@@ -1,0 +1,79 @@
+name: Bug report
+description: Correctr did something wrong, or failed to do something
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Do not paste API keys, tokens, or the contents of `config.json` if it still contains secrets.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what happened instead. Tray status text and notifications help.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the hotkey you pressed and whether a preview was showing.
+      placeholder: |
+        1. Select text in TextEdit
+        2. Press Ctrl+Cmd+C
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Correctr version
+      description: The GitHub Release you installed, for example 0.1.0. Say "built from source" and the commit if that is the case.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      description: Apple menu → About This Mac.
+      placeholder: "macOS 15.2 (Apple Silicon)"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - GitHub Release DMG
+        - GitHub Release zip
+        - Homebrew cask
+        - Built from source
+    validations:
+      required: true
+  - type: dropdown
+    id: accessibility
+    attributes:
+      label: Is Correctr enabled under Accessibility?
+      description: System Settings → Privacy & Security → Accessibility. After an update the grant has to be ticked again.
+      options:
+        - "Yes"
+        - "No"
+        - "The switch is missing"
+        - "The Accessibility pane hangs"
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and model
+      description: The provider name and model id only. Do not include the API key or base URL if the URL contains a secret.
+      placeholder: "OpenAI / gpt-4o-mini"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Optional. Logs are fine if you have removed secrets.

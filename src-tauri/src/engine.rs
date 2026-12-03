@@ -16,6 +16,8 @@ pub fn resolve(cfg: &Config) -> Resolved {
             api_key: custom.api_key.clone(),
             model: custom.model.clone(),
             temperature: cfg.temperature,
+            // Local OpenAI-compatible servers often have no key. The UI says so.
+            requires_key: false,
         };
     }
     if let Some(def) = providers::find_provider(&cfg.provider) {
@@ -49,6 +51,7 @@ pub fn resolve(cfg: &Config) -> Resolved {
                 model.to_string()
             },
             temperature: cfg.temperature,
+            requires_key: def.requires_key,
         };
     }
     // Fallback: first provider with a key, else openai
@@ -61,6 +64,7 @@ pub fn resolve(cfg: &Config) -> Resolved {
         api_key: String::new(),
         model: def.default_model.to_string(),
         temperature: cfg.temperature,
+        requires_key: def.requires_key,
     }
 }
 
@@ -117,6 +121,7 @@ mod tests {
         assert_eq!(r.kind, Kind::OpenAi);
         assert_eq!(r.api_key, "k1");
         assert_eq!(r.model, "m1");
+        assert!(!r.requires_key);
     }
 
     #[test]
@@ -136,9 +141,27 @@ mod tests {
         let r = resolve(&cfg);
         assert_eq!(r.kind, Kind::Anthropic);
         assert_eq!(r.api_key, "sk-ant");
+        assert!(r.requires_key);
         assert_eq!(r.model, "claude-sonnet-4-5"); // empty per-provider model -> default
         cfg.anthropic_model = "claude-haiku-4-5".into();
         assert_eq!(resolve(&cfg).model, "claude-haiku-4-5");
+    }
+
+    #[test]
+    fn local_custom_provider_may_omit_a_key() {
+        let mut cfg = Config::default();
+        let p = add_custom_provider(
+            &mut cfg,
+            "LM Studio".into(),
+            "http://127.0.0.1:1234/v1".into(),
+            String::new(),
+            "local-model".into(),
+        );
+        cfg.provider = p.id;
+        let r = resolve(&cfg);
+        assert!(!r.requires_key);
+        assert!(r.api_key.is_empty());
+        assert!(providers::missing_key_error(&r).is_none());
     }
 
     #[test]

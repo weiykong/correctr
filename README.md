@@ -1,7 +1,14 @@
 # Correctr
 
-AI text corrector & translator for the macOS menu bar — the Rust/Tauri rewrite of the
-Python *Smart Translator*, slimmer and with a native settings UI.
+[![CI](https://github.com/weiykong/correctr/actions/workflows/ci.yml/badge.svg)](https://github.com/weiykong/correctr/actions/workflows/ci.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![macOS 12+](https://img.shields.io/badge/macOS-12%2B-blue)](https://github.com/weiykong/correctr/releases)
+
+AI text corrector and translator for the macOS menu bar. Correctr succeeds the archived
+[Smart Translator for macOS](https://github.com/weiykong/Smart-Translator-for-macOS):
+the same `Ctrl+Cmd+C` hotkey, rebuilt in Rust and Tauri with a native settings window
+and a streaming diff HUD. Providers are OpenAI, Gemini, Anthropic, and any
+OpenAI-compatible endpoint.
 
 ## Features
 
@@ -21,16 +28,70 @@ Python *Smart Translator*, slimmer and with a native settings UI.
 - **Skills** — one-click clipboard actions (Token Saver, Debug Helper, Explain Code, Commit
   Message, JSON Cleaner) + your own
 - **Undo** — one click restores the previous clipboard
-- Keys stay local: `~/Library/Application Support/Correctr/config.json` with `600` permissions
+- **Keys stay in the Keychain** — the macOS login keychain, service `app.correctr`.
+  `config.json` holds everything else and is mode `600`. A key left in an older
+  config file is moved into the Keychain on the next launch
 
 Removed vs. the Python version: Playwright Gemini bridge, LLM-generated skill wizard,
 Ollama native protocol (any Ollama endpoint works as a custom OpenAI-compatible provider),
 and the old legacy config migration path.
 
+## Screenshots
+
+Screenshots are not in the repository yet. The shots to take (tray menu, streaming
+diff HUD, settings) and how to add them are in
+[`docs/screenshots/README.md`](docs/screenshots/README.md). Do not link images that
+are not in that folder, and do not commit a shot that shows an API key or private text.
+
+## Install
+
+macOS 12 or newer. The download is ad-hoc signed and not notarized, so Gatekeeper
+will quarantine it the first time.
+
+### Download
+
+1. Open [GitHub Releases](https://github.com/weiykong/correctr/releases) and download
+   **Correctr.dmg** (or **Correctr-macos.zip** if you prefer a zip).
+2. Open the disk image and drag **Correctr** to Applications.
+3. Clear the quarantine flag, then launch the app:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Correctr.app
+   open /Applications/Correctr.app
+   ```
+
+   You can instead right-click the app, choose **Open**, and confirm the prompt.
+
+### Homebrew
+
+Once the cask is in the tap:
+
+```bash
+brew tap weiykong/tap
+brew install --cask correctr
+```
+
+`brew` prints the same quarantine and Accessibility steps. The formula in this
+repo is [`packaging/homebrew/correctr.rb`](packaging/homebrew/correctr.rb). It is
+not in the tap until a release exists and the placeholder `sha256` in that file
+has been replaced.
+
+### Accessibility
+
+Correctr needs Accessibility permission for the global hotkey, for synthesizing
+⌘C / ⌘V, and for placing the preview next to your selection.
+
+System Settings → Privacy & Security → Accessibility → enable **Correctr**.
+
+Turn it on again after every update. The build is ad-hoc signed, so each release
+has a new code signature and macOS drops the previous grant. If the pane hangs
+or Correctr is missing from the list, use the tray item **Reset Accessibility
+Grant…**, relaunch, and tick Correctr again.
+
 ## Requirements
 
 - macOS 12+
-- Rust 1.77+, Node 18+
+- Rust stable (1.77+), Node 24 to match CI
 
 ## Develop
 
@@ -76,7 +137,8 @@ API key, model. It appears in the tray status line immediately.
 
 ## Config
 
-`~/Library/Application Support/Correctr/config.json` (0600):
+`~/Library/Application Support/Correctr/config.json` (0600) holds preferences only.
+API keys are not in this file; they live in the login Keychain (see [SECURITY.md](SECURITY.md)).
 
 ```json
 {
@@ -93,8 +155,10 @@ API key, model. It appears in the tray status line immediately.
 }
 ```
 
-API keys set in the UI take priority over env vars (`OPENAI_API_KEY`, `GEMINI_API_KEY`,
-`ANTHROPIC_API_KEY`).
+A key saved in Settings takes priority over env vars (`OPENAI_API_KEY`, `GEMINI_API_KEY`
+or `GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`). Those variables are a fallback and are
+never written to disk. Custom-provider keys are optional so a local server can run
+without one.
 
 ## Architecture
 
@@ -103,6 +167,8 @@ src-tauri/src/
   lib.rs        — app shell, tray menu, global hotkey, paste-back, preview window, commands
   ax.rs         — Accessibility: where is the selection on screen (AXBoundsForRange)
   config.rs     — config schema, persistence (0600), skills
+  secrets.rs    — which settings are written to disk; API keys stay out of the file
+  keychain.rs   — macOS login Keychain (Security framework)
   providers.rs  — OpenAI / Anthropic / Gemini / Ollama wire clients (SSE streaming) + models
   engine.rs     — provider resolution, prompt templates
 src/
@@ -121,3 +187,7 @@ macOS notes worth knowing before changing the paste/HUD code:
   shadow is drawn from a rectangular backing store and reads as an outline), and its blur is
   clipped with `clip-path: inset(0 round 12px)` because WKWebView does not round a
   backdrop-filter layer that also hosts children.
+
+## License
+
+[MIT](LICENSE) © 2026 Weiykong

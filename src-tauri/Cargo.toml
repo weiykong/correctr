@@ -1,8 +1,12 @@
 [package]
 name = "correctr"
+# App version. package.json is checked against this (scripts/sync-version.mjs).
+# tauri.conf.json omits `version` so the bundle version comes from here too.
 version = "0.1.0"
 description = "AI text corrector & translator for macOS menu bar"
-authors = ["you"]
+authors = ["Weiykong <weiyuankong@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/weiykong/correctr"
 edition = "2021"
 rust-version = "1.77"
 

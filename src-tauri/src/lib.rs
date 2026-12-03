@@ -4,11 +4,15 @@
 mod config;
 mod engine;
 mod providers;
+mod secrets;
 
 #[cfg(target_os = "macos")]
 mod ax;
+#[cfg(target_os = "macos")]
+mod keychain;
 
 use config::Config;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::tray::TrayIconBuilder;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -24,9 +28,14 @@ pub struct AppState {
     /// Bundle id of the app that was frontmost when the request started — the
     /// place the result has to be pasted back into.
     pub target_app: Mutex<Option<String>>,
+    /// True while an LLM request is in flight.
+    pub busy: AtomicBool,
+    /// True while the hotkey handler is copying the selection.
+    pub capturing: AtomicBool,
 }
 
 pub fn run() {
+    let (initial_config, key_warning) = config::load();
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -38,11 +47,17 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            config: Mutex::new(config::load()),
+            config: Mutex::new(initial_config),
             undo_stack: Mutex::new(Vec::new()),
             target_app: Mutex::new(None),
+            busy: AtomicBool::new(false),
+            capturing: AtomicBool::new(false),
         })
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(warning) = &key_warning {
+                log::error!("{warning}");
+                notify(app.handle(), "Correctr — Keychain", warning);
+            }
             // Menu-bar only: no Dock icon — the tray is the app's whole presence.
             // The settings window still opens on demand from the tray menu.
             #[cfg(target_os = "macos")]
@@ -63,20 +78,12 @@ pub fn run() {
             // NOTE: on macOS the event tap needs Accessibility permission;
             // without it registration can succeed but never fire. We check
             // that up front and guide the user from the tray.
-            let h = app.handle().clone();
             // Register from config, not a hardcoded default — a combo saved in
-            // Settings must survive a restart.
-            let initial_hotkey = normalize_hotkey(&app.state::<AppState>().config.lock().unwrap().hotkey);
-            let hotkey_res = app.global_shortcut().on_shortcut(
-                if initial_hotkey.is_empty() { "ctrl+cmd+c" } else { initial_hotkey.as_str() },
-                move |_app, _sc, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        hotkey_correct(h.clone());
-                    }
-                },
-            );
-            if let Err(e) = hotkey_res {
-                log::error!("hotkey registration failed: {e}");
+            // Settings must survive a restart. Registration can succeed before
+            // Accessibility is granted and still never fire; the grant path
+            // registers again.
+            if let Err(err) = register_saved_hotkey(&handle) {
+                log::error!("{err}");
                 set_status(&handle, "✗ hotkey");
             }
 
@@ -91,9 +98,20 @@ pub fn run() {
                 {
                     let trusted = prompt_accessibility();
                     log::info!("accessibility prompt raised (trusted now: {trusted})");
+                    if trusted {
+                        match reregister_saved_hotkey(&handle) {
+                            Ok(()) => set_status(&handle, ""),
+                            Err(err) => {
+                                log::error!("{err}");
+                                set_status(&handle, "✗ hotkey");
+                            }
+                        }
+                    }
                 }
                 // Watch for the switch being flipped — sparse checks only.
-                watch_accessibility(handle.clone());
+                if !accessibility_granted() {
+                    watch_accessibility(handle.clone());
+                }
             }
 
             // Create (hidden) settings and preview windows eagerly so first open is instant.
@@ -160,12 +178,19 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         None::<&str>,
     )?;
 
+    // Show the saved combo. Only pass it as an accelerator when it validates,
+    // so a bad string cannot fail the whole menu build.
+    let hotkey_accel = if validate_hotkey(&cfg.hotkey).is_ok() {
+        Some(cfg.hotkey.as_str())
+    } else {
+        None
+    };
     let correct = MenuItem::with_id(
         app,
         "correct",
         "Correct Selection / Clipboard",
         true,
-        Some("Ctrl+Cmd+C"),
+        hotkey_accel,
     )?;
 
     // Translate submenu
@@ -852,7 +877,13 @@ fn watch_accessibility(app: tauri::AppHandle) {
     static WATCHING: AtomicBool = AtomicBool::new(false);
 
     if accessibility_granted() {
-        set_status(&app, "");
+        match reregister_saved_hotkey(&app) {
+            Ok(()) => set_status(&app, ""),
+            Err(err) => {
+                log::error!("{err}");
+                set_status(&app, "✗ hotkey");
+            }
+        }
         return;
     }
     if WATCHING.swap(true, Ordering::SeqCst) {
@@ -862,8 +893,17 @@ fn watch_accessibility(app: tauri::AppHandle) {
         for delay in [2u64, 4, 8, 16, 32, 60] {
             std::thread::sleep(std::time::Duration::from_secs(delay));
             if accessibility_granted() {
-                set_status(&app, "");
-                log::info!("accessibility permission granted — tray warning cleared");
+                match reregister_saved_hotkey(&app) {
+                    Ok(()) => {
+                        set_status(&app, "");
+                        log::info!("accessibility permission granted — hotkey registered");
+                    }
+                    Err(err) => {
+                        log::error!("{err}");
+                        set_status(&app, "✗ hotkey");
+                        notify(&app, "Correctr — hotkey", &err);
+                    }
+                }
                 break;
             }
         }
@@ -896,8 +936,29 @@ struct PreviewStartPayload {
     streaming: bool,
 }
 
+struct BusyGuard(tauri::AppHandle);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.state::<AppState>().busy.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CaptureGuard(tauri::AppHandle);
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.0.state::<AppState>().capturing.store(false, Ordering::SeqCst);
+    }
+}
+
 fn spawn_llm(app: tauri::AppHandle, prompt: String, original_text: Option<String>, auto_paste: bool) {
+    if app.state::<AppState>().busy.swap(true, Ordering::SeqCst) {
+        notify(&app, "Correctr", "Already working on a request");
+        return;
+    }
     tauri::async_runtime::spawn(async move {
+        let _busy = BusyGuard(app.clone());
         set_busy(&app, true);
         set_status(&app, "⏳");
         // Capture the app we must paste back into before the preview HUD (which
@@ -1159,8 +1220,13 @@ fn undo_clipboard(app: tauri::AppHandle) {
 
 fn hotkey_correct(app: tauri::AppHandle) {
     // Never block the Carbon event handler: waiting for the hotkey modifiers
-    // to come up plus polling the pasteboard can take ~2 s.
+    // to come up plus polling the pasteboard can take ~2 s. Ignore a second
+    // press until this copy finishes; the LLM call has its own busy flag.
+    if app.state::<AppState>().capturing.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(move || {
+        let _capture = CaptureGuard(app.clone());
         if !accessibility_granted() {
             set_status(&app, "⚠ Accessibility");
             notify(
@@ -1181,6 +1247,15 @@ fn hotkey_correct(app: tauri::AppHandle) {
         {
             let released = keys::wait_for_modifier_release(1500);
             log::info!("hotkey: modifiers released={released}");
+            if !released {
+                set_status(&app, "✗ modifiers held");
+                notify(
+                    &app,
+                    "Correctr",
+                    "Release the hotkey modifiers, then press the shortcut again.",
+                );
+                return;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(80));
 
@@ -1406,21 +1481,28 @@ fn get_hotkey(state: State<'_, AppState>) -> String {
 }
 
 /// Canonical form for the global-shortcut plugin: `ctrl+cmd+c` — modifiers
-/// first, the key last. Returns empty when no key is present.
+/// first (deduped, in the order given), the key last. Returns empty when no
+/// non-modifier key is present.
 fn normalize_hotkey(hotkey: &str) -> String {
-    let mut mods = Vec::new();
+    let mut mods: Vec<&str> = Vec::new();
     let mut key = String::new();
     for raw in hotkey.split('+') {
         let p = raw.trim().to_lowercase();
         if p.is_empty() {
             continue;
         }
-        match p.as_str() {
-            "ctrl" | "control" => mods.push("ctrl"),
-            "cmd" | "command" | "meta" => mods.push("cmd"),
-            "alt" | "option" => mods.push("alt"),
-            "shift" => mods.push("shift"),
-            _ => key = p,
+        let canon = match p.as_str() {
+            "ctrl" | "control" => "ctrl",
+            "cmd" | "command" | "meta" => "cmd",
+            "alt" | "option" => "alt",
+            "shift" => "shift",
+            _ => {
+                key = p;
+                continue;
+            }
+        };
+        if !mods.contains(&canon) {
+            mods.push(canon);
         }
     }
     if key.is_empty() {
@@ -1430,37 +1512,113 @@ fn normalize_hotkey(hotkey: &str) -> String {
     mods.join("+")
 }
 
+fn validate_hotkey(hotkey: &str) -> Result<String, String> {
+    let shortcut = normalize_hotkey(hotkey);
+    if shortcut.is_empty() {
+        return Err("Hotkey must include a key (for example Ctrl+Cmd+C)".into());
+    }
+    let has_modifier = shortcut
+        .split('+')
+        .any(|part| matches!(part, "ctrl" | "cmd" | "alt" | "shift"));
+    if !has_modifier {
+        return Err(
+            "Hotkey must include a modifier (Ctrl, Cmd, Alt, or Shift) so it does not capture ordinary typing"
+                .into(),
+        );
+    }
+    Ok(shortcut)
+}
+
+fn hotkey_register_error(shortcut: &str, err: &str) -> String {
+    format!(
+        "Could not register {shortcut}: {err}. Grant Accessibility permission (and tick Correctr again after an update), and pick a shortcut no other app is using."
+    )
+}
+
+fn saved_shortcut(app: &tauri::AppHandle) -> String {
+    let raw = app.state::<AppState>().config.lock().unwrap().hotkey.clone();
+    validate_hotkey(&raw).unwrap_or_else(|err| {
+        log::warn!("saved hotkey {raw:?} is not usable ({err}); using ctrl+cmd+c");
+        "ctrl+cmd+c".to_string()
+    })
+}
+
+fn attach_shortcut(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
+    let app_h = app.clone();
+    app.global_shortcut()
+        .on_shortcut(shortcut, move |_app, _sc, event| {
+            if event.state() == ShortcutState::Pressed {
+                hotkey_correct(app_h.clone());
+            }
+        })
+        .map_err(|err| err.to_string())
+}
+
+fn register_shortcut(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
+    if app.global_shortcut().is_registered(shortcut) {
+        return Ok(());
+    }
+    attach_shortcut(app, shortcut).map_err(|err| hotkey_register_error(shortcut, &err))
+}
+
+/// Drop and create the registration again. Needed after Accessibility is
+/// granted: a shortcut registered while untrusted can sit in the table and
+/// never fire.
+fn reregister_shortcut(app: &tauri::AppHandle, shortcut: &str) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    if gs.is_registered(shortcut) {
+        let _ = gs.unregister(shortcut);
+    }
+    attach_shortcut(app, shortcut).map_err(|err| hotkey_register_error(shortcut, &err))
+}
+
+fn register_saved_hotkey(app: &tauri::AppHandle) -> Result<(), String> {
+    let shortcut = saved_shortcut(app);
+    register_shortcut(app, &shortcut)
+}
+
+fn reregister_saved_hotkey(app: &tauri::AppHandle) -> Result<(), String> {
+    let shortcut = saved_shortcut(app);
+    reregister_shortcut(app, &shortcut)
+}
+
 #[tauri::command]
 fn set_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let old = {
-        let mut cfg = state.config.lock().unwrap();
-        let old = cfg.hotkey.clone();
-        cfg.hotkey = hotkey.clone();
-        config::save(&cfg).map_err(|e| e.to_string())?;
-        old
-    };
-    let shortcut = normalize_hotkey(&hotkey);
-    if shortcut.is_empty() {
-        return Err("Hotkey must include a key (e.g. Ctrl+Cmd+C)".into());
+    let shortcut = validate_hotkey(&hotkey)?;
+    let old_raw = app.state::<AppState>().config.lock().unwrap().hotkey.clone();
+    let old_norm = normalize_hotkey(&old_raw);
+
+    // Register the new combo before forgetting the old one, and before saving,
+    // so a rejected shortcut or a failed save leaves the previous hotkey in place.
+    if shortcut != old_norm || !app.global_shortcut().is_registered(shortcut.as_str()) {
+        register_shortcut(&app, &shortcut)?;
     }
-    let gs = app.global_shortcut();
-    let old_norm = normalize_hotkey(&old);
-    if !old_norm.is_empty() && old_norm != shortcut {
-        // Drop the old combo so two hotkeys don't both fire.
-        let _ = gs.unregister(old_norm.as_str());
-    }
-    let app_h = app.clone();
-    gs.on_shortcut(shortcut.as_str(), move |_a, _s, ev| {
-        if ev.state() == ShortcutState::Pressed {
-            hotkey_correct(app_h.clone());
+
+    let mut cfg = app.state::<AppState>().config.lock().unwrap().clone();
+    cfg.hotkey = hotkey;
+    if let Err(err) = config::save(&cfg) {
+        if shortcut != old_norm {
+            let _ = app.global_shortcut().unregister(shortcut.as_str());
+            if validate_hotkey(&old_raw).is_ok() {
+                let _ = register_shortcut(&app, &old_norm);
+            }
         }
-    })
-    .map_err(|e| e.to_string())
+        return Err(err.to_string());
+    }
+    *app.state::<AppState>().config.lock().unwrap() = cfg;
+
+    if !old_norm.is_empty() && old_norm != shortcut {
+        let _ = app.global_shortcut().unregister(old_norm.as_str());
+    }
+    refresh_tray(&app);
+    Ok(())
 }
 
 #[tauri::command]
 fn accept_preview(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("Nothing to accept yet".into());
+    }
     hide_preview_window(&app);
     let state = app.state::<AppState>();
     push_undo(&state.undo_stack, &read_clipboard(&app));
@@ -1531,7 +1689,7 @@ mod pasteboard_tests {
 
 #[cfg(test)]
 mod hotkey_tests {
-    use super::normalize_hotkey;
+    use super::{normalize_hotkey, validate_hotkey};
 
     #[test]
     fn canonicalizes_modifiers_then_key() {
@@ -1544,6 +1702,21 @@ mod hotkey_tests {
     fn key_must_be_present() {
         assert_eq!(normalize_hotkey("Ctrl+Shift"), "");
         assert_eq!(normalize_hotkey(""), "");
+    }
+
+    #[test]
+    fn duplicate_modifiers_collapse() {
+        assert_eq!(normalize_hotkey("Ctrl+Ctrl+Cmd+C"), "ctrl+cmd+c");
+        assert_eq!(normalize_hotkey("Shift+Ctrl+Shift+A"), "shift+ctrl+a");
+    }
+
+    #[test]
+    fn validate_requires_a_modifier_and_a_key() {
+        assert_eq!(validate_hotkey("Ctrl+Cmd+C").unwrap(), "ctrl+cmd+c");
+        assert_eq!(validate_hotkey("Alt+Space").unwrap(), "alt+space");
+        assert!(validate_hotkey("C").is_err());
+        assert!(validate_hotkey("Ctrl+Shift").is_err());
+        assert!(validate_hotkey("").is_err());
     }
 }
 

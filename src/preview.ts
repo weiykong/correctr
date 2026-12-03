@@ -17,6 +17,8 @@ interface DiffWord {
 let originalText = "";
 let currentResult = "";
 let isStreaming = false;
+// A provider or stream failure must not leave Enter able to paste a hidden partial.
+let failed = false;
 
 const app = document.getElementById("preview-app")!;
 const currentWin = getCurrentWindow();
@@ -48,10 +50,13 @@ function dismiss(): void {
 }
 
 function accept(): void {
-  if (closing) return;
+  if (closing || failed || !currentResult.trim()) return;
   closing = true;
   armed = false;
-  invoke("accept_preview", { text: currentResult }).catch(console.error);
+  invoke("accept_preview", { text: currentResult }).catch((err) => {
+    closing = false;
+    console.error(err);
+  });
 }
 
 currentWin.onFocusChanged(({ payload: focused }) => {
@@ -219,6 +224,7 @@ async function initListeners() {
     originalText = event.payload.original || "";
     currentResult = event.payload.initial || "";
     isStreaming = event.payload.streaming ?? true;
+    failed = false;
     arm();
     renderUI();
   });
@@ -248,10 +254,12 @@ async function initListeners() {
 
   await listen<string>("preview-error", (event) => {
     isStreaming = false;
+    failed = true;
     const viewDiff = document.getElementById("view-diff");
     if (viewDiff) {
       viewDiff.innerHTML = `<span style="color:var(--red);">Error: ${escapeHtml(event.payload)}</span>`;
     }
+    document.getElementById("footer-accept")?.setAttribute("disabled", "");
   });
 }
 

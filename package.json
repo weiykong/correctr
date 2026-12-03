@@ -2,10 +2,11 @@
   "name": "correctr",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "node scripts/sync-version.mjs --check && tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },

@@ -223,7 +223,7 @@ function tabProvider(): string {
       ${field(
         "API key",
         `<input type="password" id="key-${id}" placeholder="sk-…" value="${esc(cfg.api_keys[id] ?? "")}" spellcheck="false">`,
-        "Stored locally in config.json (chmod 600). Environment variables are used as a fallback.",
+        "Stored in the macOS Keychain, not in config.json. An environment variable is used only when this is empty.",
       )}
       <div class="field">
         <label>Model</label>
@@ -249,6 +249,7 @@ function tabProvider(): string {
         ${field(
           "API key",
           `<input type="password" id="cp-key" value="${esc(custom.api_key)}" placeholder="optional for local servers" spellcheck="false">`,
+          "Optional for a local server. Saved in the Keychain when set.",
         )}
         ${field(
           "Model",
@@ -407,7 +408,7 @@ function tabGeneral(): string {
         <button class="btn ghost" id="save-hotkey">Update</button>
       </div>
       <span class="hint" style="display:block;margin-top:9px;font-size:10.5px;color:var(--text-3)">
-        Requires Accessibility permission in System Settings → Privacy &amp; Security.
+        Requires Accessibility (System Settings → Privacy &amp; Security). After each update, tick Correctr again — the ad-hoc signature changes, so macOS drops the previous grant.
       </span>
     </section>
 
@@ -426,7 +427,7 @@ function tabGeneral(): string {
       <div class="section-head">
         <div>
           <h2>Config file</h2>
-          <p class="sub"><code>~/Library/Application Support/Correctr/config.json</code> — permissions 600.</p>
+          <p class="sub"><code>~/Library/Application Support/Correctr/config.json</code> — preferences only, mode 600. API keys are in the Keychain.</p>
         </div>
       </div>
       <div class="actions" style="margin-top:0">
@@ -496,7 +497,7 @@ function wire(): void {
       const cp = cfg.custom_providers.find((p) => p.id === cfg.provider)!;
       cp.name = q<HTMLInputElement>("#cp-name")!.value;
       cp.base_url = q<HTMLInputElement>("#cp-url")!.value;
-      cp.api_key = q<HTMLInputElement>("#cp-key")!.value;
+      cp.api_key = q<HTMLInputElement>("#cp-key")!.value.trim();
       cp.model = q<HTMLInputElement>("#cp-model")!.value;
       persist().then(() => banner("ok", "Saved"));
     });
@@ -650,7 +651,7 @@ const FALLBACK: Config = {
   temperature: null,
   languages: ["French", "English", "Chinese", "Spanish"],
   preview_before_replace: true,
-  auto_paste: false,
+  auto_paste: true,
   hotkey: "Ctrl+Cmd+C",
   custom_providers: [],
   skills: [],

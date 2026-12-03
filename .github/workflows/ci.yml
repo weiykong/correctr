@@ -15,7 +15,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run build # tsc --noEmit && vite build
+      - run: node scripts/sync-version.mjs --check
+      - run: node scripts/changelog-notes.mjs --check
+      - run: npm run build # version check + tsc --noEmit && vite build
 
   rust:
     # macOS runner: the crate is macOS-targeted (AX/pasteboard modules) and

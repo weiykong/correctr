@@ -20,6 +20,8 @@ pub struct CustomProvider {
     pub id: String,
     pub name: String,
     pub base_url: String,
+    /// Not written to disk. Empty on disk; hydrated from the Keychain.
+    #[serde(default)]
     pub api_key: String,
     pub model: String,
 }
@@ -48,8 +50,9 @@ pub struct Config {
     pub custom_providers: Vec<CustomProvider>,
     #[serde(default)]
     pub skills: Vec<Skill>,
+    /// Provider id → key. Kept in memory only; `save` strips this before writing.
     #[serde(default)]
-    pub api_keys: HashMap<String, String>, // provider id -> key (600 perms on file)
+    pub api_keys: HashMap<String, String>,
     #[serde(default)]
     pub models: HashMap<String, Vec<String>>, // provider id -> known/fetched model ids
 }
@@ -95,15 +98,28 @@ pub fn config_path() -> PathBuf {
         .join("config.json")
 }
 
-pub fn load() -> Config {
+fn read_config_file() -> Config {
     let path = config_path();
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => Config::default(),
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+        Err(err) => {
+            log::error!("could not read {}: {err}", path.display());
+            return Config::default();
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::error!(
+                "config.json is not valid ({err}); using defaults and leaving the file untouched"
+            );
+            Config::default()
+        }
     }
 }
 
-pub fn save(cfg: &Config) -> std::io::Result<()> {
+fn write_config_file(cfg: &Config) -> std::io::Result<()> {
     let path = config_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -116,6 +132,78 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+/// Load preferences and fill API keys from the Keychain.
+///
+/// The string is a warning for the user when a key could not be moved or read.
+/// The returned config is still usable.
+pub fn load() -> (Config, Option<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cfg = read_config_file();
+        let store = crate::keychain::KeychainStore;
+        match crate::secrets::migrate_plaintext(&mut cfg, &store) {
+            Ok(changed) => {
+                if changed {
+                    if let Err(err) = write_config_file(&cfg) {
+                        let _ = crate::secrets::hydrate(&mut cfg, &store);
+                        return (
+                            cfg,
+                            Some(format!(
+                                "API keys are in the Keychain, but config.json could not be updated ({err})."
+                            )),
+                        );
+                    }
+                }
+                if let Err(err) = crate::secrets::hydrate(&mut cfg, &store) {
+                    return (
+                        cfg,
+                        Some(format!("Could not read API keys from the Keychain ({err}).")),
+                    );
+                }
+                (cfg, None)
+            }
+            Err(err) => {
+                // `cfg` may have had earlier keys removed after a partial copy.
+                // Re-read the file, which was not rewritten, and overlay whatever
+                // did make it into the Keychain.
+                let mut fresh = read_config_file();
+                let _ = crate::secrets::hydrate(&mut fresh, &store);
+                (
+                    fresh,
+                    Some(format!(
+                        "Could not move API keys into the Keychain ({err}). They are still in config.json."
+                    )),
+                )
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (read_config_file(), None)
+    }
+}
+
+/// Persist preferences. On macOS, API keys are written to the Keychain and
+/// stripped from the file. A Keychain failure leaves the file unchanged.
+pub fn save(cfg: &Config) -> std::io::Result<()> {
+    let previous_custom_ids: Vec<String> = read_config_file()
+        .custom_providers
+        .iter()
+        .map(|provider| provider.id.clone())
+        .collect();
+    #[cfg(target_os = "macos")]
+    {
+        crate::secrets::persist_secrets(cfg, &previous_custom_ids, &crate::keychain::KeychainStore)
+            .map_err(std::io::Error::other)?;
+        write_config_file(&crate::secrets::redact(cfg))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = previous_custom_ids;
+        write_config_file(cfg)
+    }
 }
 
 fn skill(id: &str, name: &str, desc: &str, prompt: &str) -> Skill {

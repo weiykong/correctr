@@ -56,7 +56,7 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFRelease(cf: *const c_void);
+    fn CFRelease(cf: *mut c_void);
 }
 
 pub struct KeychainStore;

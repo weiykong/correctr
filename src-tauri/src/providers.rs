@@ -10,7 +10,10 @@ pub enum Kind {
     OpenAi,    // /chat/completions
     Anthropic, // /messages
     Gemini,    // :generateContent
-    Ollama,    // /api/generate
+    /// Native `/api/generate`. Resolvers use the OpenAI protocol for Ollama,
+    /// so nothing constructs this today; the streamer stays for that wire format.
+    #[allow(dead_code)]
+    Ollama,
 }
 
 pub struct ProviderDef {
@@ -79,6 +82,9 @@ pub struct Resolved {
     pub api_key: String,
     pub model: String,
     pub temperature: Option<f32>,
+    /// Preset providers require a key. Custom OpenAI-compatible endpoints do
+    /// not, so a local server can be used without one.
+    pub requires_key: bool,
 }
 
 pub fn strip_think_blocks(text: &str) -> String {
@@ -233,14 +239,6 @@ impl Utf8Chunks {
         }
         out
     }
-
-    /// Flush at end of stream: bytes still held back are invalid UTF-8, so
-    /// decode them lossily rather than dropping them.
-    fn finish(&mut self) -> String {
-        let out = String::from_utf8_lossy(&self.buf).into_owned();
-        self.buf.clear();
-        out
-    }
 }
 
 /// Accumulates the model output and hands the caller the visible part only,
@@ -286,8 +284,11 @@ pub fn client() -> Client {
     CLIENT
         .get_or_init(|| {
             Client::builder()
-                .timeout(Duration::from_secs(180))
                 .connect_timeout(Duration::from_secs(10))
+                // Each read resets this, so a stream can run longer than 90s
+                // as long as tokens keep arriving. Total time is capped.
+                .read_timeout(Duration::from_secs(90))
+                .timeout(Duration::from_secs(600))
                 .build()
                 .unwrap_or_default()
         })
@@ -332,9 +333,92 @@ fn parse_retry_after(value: &str) -> Option<u64> {
         .map(|s| s.min(MAX_BACKOFF_SECS))
 }
 
-/// Send with backoff on 429/5xx and connect errors, honoring the `Retry-After`
-/// seconds form. Returns the final response; the caller formats the error from
-/// its body. Only a non-retryable status or the last attempt exits early.
+fn retryable_transport(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout()
+}
+
+fn transport_err(name: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("{name} timed out before responding. Check your network and try again.")
+    } else if err.is_connect() {
+        format!("{name} could not be reached. Check the endpoint and your network.")
+    } else {
+        format!("{name} request failed: {err}")
+    }
+}
+
+fn stream_err(name: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("{name} stopped responding (timed out). Check your network and try again.")
+    } else if err.is_connect() {
+        format!("{name} connection dropped. Check your network and try again.")
+    } else {
+        format!("{name} stream interrupted: {err}")
+    }
+}
+
+/// `None` when the provider does not require a key, or one is set.
+pub fn missing_key_error(resolved: &Resolved) -> Option<String> {
+    if resolved.requires_key && resolved.api_key.trim().is_empty() {
+        Some(format!(
+            "Set an API key for {} in Settings (or its env var)",
+            resolved.name
+        ))
+    } else {
+        None
+    }
+}
+
+/// Percent-encode a single URL path segment. Model ids occasionally contain
+/// characters (`/`, `:`, spaces) that would otherwise break the Gemini URL.
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Provider error object embedded in a 200 SSE/JSON line. `error: null` is not an error.
+fn value_error(value: &Value) -> Option<String> {
+    let err = value.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    if let Some(text) = err.as_str() {
+        let text = text.trim();
+        return if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        };
+    }
+    let message = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .trim();
+    if message.is_empty() {
+        Some("the provider returned an error".to_string())
+    } else {
+        Some(message.to_string())
+    }
+}
+
+async fn read_http_error(name: &str, status: StatusCode, resp: Response) -> String {
+    match resp.text().await {
+        Ok(text) => http_error(name, status.as_u16(), &text),
+        Err(err) => format!(
+            "{name} HTTP {}: could not read the error response ({err})",
+            status.as_u16()
+        ),
+    }
+}
 async fn send_with_retry(http: &Client, req: &Request, name: &str) -> Result<Response, String> {
     let mut delay = 1u64;
     for attempt in 1..=MAX_ATTEMPTS {
@@ -361,11 +445,11 @@ async fn send_with_retry(http: &Client, req: &Request, name: &str) -> Result<Res
                 delay = (delay * 2).min(MAX_BACKOFF_SECS);
             }
             Err(e) => {
-                if attempt == MAX_ATTEMPTS || !e.is_connect() {
-                    return Err(format!("{name} request failed: {e}"));
+                if attempt == MAX_ATTEMPTS || !retryable_transport(&e) {
+                    return Err(transport_err(name, &e));
                 }
                 log::warn!(
-                    "{name} connect error — retry in {delay}s (attempt {attempt}/{MAX_ATTEMPTS})"
+                    "{name} network error — retry in {delay}s (attempt {attempt}/{MAX_ATTEMPTS}): {e}"
                 );
                 sleep(Duration::from_secs(delay)).await;
                 delay = (delay * 2).min(MAX_BACKOFF_SECS);
@@ -391,11 +475,8 @@ where
     if resolved.model.trim().is_empty() {
         return Err(format!("No model selected for {}", resolved.name));
     }
-    if resolved.api_key.trim().is_empty() && resolved.kind != Kind::Ollama {
-        return Err(format!(
-            "Set an API key for {} in Settings (or its env var)",
-            resolved.name
-        ));
+    if let Some(err) = missing_key_error(resolved) {
+        return Err(err);
     }
     let http = client();
     let raw = match resolved.kind {
@@ -407,6 +488,14 @@ where
         Kind::Ollama => generate_ollama_stream(&http, resolved, prompt, &mut on_chunk).await?,
     };
     Ok(strip_think_blocks(&raw))
+}
+
+/// End the stream with a newline, so the line loops also parse a last line the
+/// server left unterminated (and flush any bytes the UTF-8 decoder held back).
+fn with_final_newline<B: From<&'static str>, E>(
+    stream: impl futures_util::Stream<Item = Result<B, E>> + Unpin,
+) -> impl futures_util::Stream<Item = Result<B, E>> + Unpin {
+    stream.chain(futures_util::stream::iter([Ok(B::from("\n"))]))
 }
 
 async fn generate_openai_stream<F>(
@@ -426,9 +515,11 @@ where
     if let Some(t) = r.temperature {
         body["temperature"] = json!(t);
     }
-    let req = http
-        .post(format!("{}/chat/completions", r.base_url))
-        .bearer_auth(&r.api_key)
+    let mut builder = http.post(format!("{}/chat/completions", r.base_url));
+    if !r.api_key.trim().is_empty() {
+        builder = builder.bearer_auth(&r.api_key);
+    }
+    let req = builder
         .json(&body)
         .build()
         .map_err(|e| format!("{} request failed: {}", r.name, e))?;
@@ -436,17 +527,16 @@ where
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(http_error(&r.name, status.as_u16(), &text));
+        return Err(read_http_error(&r.name, status, resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = with_final_newline(resp.bytes_stream());
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
     let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
+        let chunk = chunk_res.map_err(|e| stream_err(&r.name, &e))?;
         line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
@@ -462,6 +552,9 @@ where
                     break;
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if let Some(message) = value_error(&v) {
+                        return Err(format!("{}: {message}", r.name));
+                    }
                     if let Some(delta) = v
                         .get("choices")
                         .and_then(|c| c.get(0))
@@ -475,10 +568,6 @@ where
             }
         }
     }
-
-    line_buf.push_str(&utf8.finish());
-    // The flushed tail has no trailing newline and SSE frames always end in
-    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -501,10 +590,13 @@ where
     if let Some(t) = r.temperature {
         body["temperature"] = json!(t);
     }
-    let req = http
+    let mut builder = http
         .post(format!("{}/messages", r.base_url))
-        .header("x-api-key", &r.api_key)
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", "2023-06-01");
+    if !r.api_key.trim().is_empty() {
+        builder = builder.header("x-api-key", &r.api_key);
+    }
+    let req = builder
         .json(&body)
         .build()
         .map_err(|e| format!("{} request failed: {}", r.name, e))?;
@@ -512,17 +604,16 @@ where
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(http_error(&r.name, status.as_u16(), &text));
+        return Err(read_http_error(&r.name, status, resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = with_final_newline(resp.bytes_stream());
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
     let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
+        let chunk = chunk_res.map_err(|e| stream_err(&r.name, &e))?;
         line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
@@ -535,6 +626,9 @@ where
             if let Some(data) = line.strip_prefix("data:") {
                 let data = data.trim();
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if let Some(message) = value_error(&v) {
+                        return Err(format!("{}: {message}", r.name));
+                    }
                     let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     if ev_type == "content_block_delta" {
                         if let Some(delta) = v
@@ -549,10 +643,6 @@ where
             }
         }
     }
-
-    line_buf.push_str(&utf8.finish());
-    // The flushed tail has no trailing newline and SSE frames always end in
-    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -572,12 +662,15 @@ where
     if let Some(t) = r.temperature {
         body["generationConfig"] = json!({"temperature": t});
     }
-    let req = http
-        .post(format!(
-            "{}/models/{}:streamGenerateContent?alt=sse",
-            r.base_url, r.model
-        ))
-        .header("x-goog-api-key", &r.api_key)
+    let mut builder = http.post(format!(
+        "{}/models/{}:streamGenerateContent?alt=sse",
+        r.base_url,
+        encode_path_segment(&r.model)
+    ));
+    if !r.api_key.trim().is_empty() {
+        builder = builder.header("x-goog-api-key", &r.api_key);
+    }
+    let req = builder
         .json(&body)
         .build()
         .map_err(|e| format!("{} request failed: {}", r.name, e))?;
@@ -585,17 +678,16 @@ where
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(http_error(&r.name, status.as_u16(), &text));
+        return Err(read_http_error(&r.name, status, resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = with_final_newline(resp.bytes_stream());
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
     let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
+        let chunk = chunk_res.map_err(|e| stream_err(&r.name, &e))?;
         line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
@@ -608,6 +700,9 @@ where
             if let Some(data) = line.strip_prefix("data:") {
                 let data = data.trim();
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if let Some(message) = value_error(&v) {
+                        return Err(format!("{}: {message}", r.name));
+                    }
                     if let Some(parts) = v
                         .get("candidates")
                         .and_then(|c| c.get(0))
@@ -627,10 +722,6 @@ where
             }
         }
     }
-
-    line_buf.push_str(&utf8.finish());
-    // The flushed tail has no trailing newline and SSE frames always end in
-    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -657,17 +748,16 @@ where
 
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(http_error(&r.name, status.as_u16(), &text));
+        return Err(read_http_error(&r.name, status, resp).await);
     }
 
-    let mut stream = resp.bytes_stream();
+    let mut stream = with_final_newline(resp.bytes_stream());
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
     let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
+        let chunk = chunk_res.map_err(|e| stream_err(&r.name, &e))?;
         line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
@@ -678,16 +768,15 @@ where
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if let Some(message) = value_error(&v) {
+                    return Err(format!("{}: {message}", r.name));
+                }
                 if let Some(delta) = v.get("response").and_then(|r| r.as_str()) {
                     sink.push(delta);
                 }
             }
         }
     }
-
-    line_buf.push_str(&utf8.finish());
-    // The flushed tail has no trailing newline and SSE frames always end in
-    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -701,24 +790,31 @@ pub async fn list_models(r: &Resolved) -> Result<Vec<String>, String> {
         Kind::OpenAi => format!("{}/models", r.base_url),
     };
     let mut req = http.get(&url);
-    match r.kind {
-        Kind::OpenAi => req = req.bearer_auth(&r.api_key),
-        Kind::Anthropic => {
-            req = req
-                .header("x-api-key", &r.api_key)
-                .header("anthropic-version", "2023-06-01")
+    if !r.api_key.trim().is_empty() {
+        match r.kind {
+            Kind::OpenAi => req = req.bearer_auth(&r.api_key),
+            Kind::Anthropic => req = req.header("x-api-key", &r.api_key),
+            Kind::Gemini => req = req.header("x-goog-api-key", &r.api_key),
+            Kind::Ollama => {}
         }
-        Kind::Gemini => req = req.header("x-goog-api-key", &r.api_key),
-        Kind::Ollama => {}
     }
-    let req = req.build().map_err(|e| e.to_string())?;
+    if r.kind == Kind::Anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+    let req = req
+        .build()
+        .map_err(|e| format!("{} request failed: {e}", r.name))?;
     let resp = send_with_retry(&http, &req, &r.name).await?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(http_error(&r.name, status.as_u16(), &text));
+        return Err(read_http_error(&r.name, status, resp).await);
     }
-    let payload: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|err| format!("{} model list could not be read: {err}", r.name))?;
+    let payload: Value = serde_json::from_str(&text)
+        .map_err(|_| format!("{} returned a model list that was not JSON", r.name))?;
     let items = payload
         .get("data")
         .or_else(|| payload.get("models"))
@@ -762,7 +858,6 @@ mod tests {
             let mut d = Utf8Chunks::new();
             let mut out = d.push(&bytes[..cut]);
             out.push_str(&d.push(&bytes[cut..]));
-            out.push_str(&d.finish());
             assert_eq!(out, s, "cut at byte {cut}");
         }
     }
@@ -783,7 +878,6 @@ mod tests {
         let mut d = Utf8Chunks::new();
         let mut out = d.push(b"hello ");
         out.push_str(&d.push(b"world"));
-        out.push_str(&d.finish());
         assert_eq!(out, "hello world");
     }
 
@@ -975,6 +1069,7 @@ Result"
             api_key: "k".into(),
             model: "m".into(),
             temperature: None,
+            requires_key: false,
         };
 
         let mut seen = String::new();
@@ -1003,6 +1098,7 @@ Result"
             api_key: "k".into(),
             model: "m".into(),
             temperature: None,
+            requires_key: false,
         };
 
         let mut seen = String::new();
@@ -1065,6 +1161,7 @@ Result"
             api_key: "k".into(),
             model: "m".into(),
             temperature: None,
+            requires_key: false,
         };
 
         let handle = tokio::spawn(async move {
@@ -1125,6 +1222,111 @@ Result"
         let resp = send_with_retry(&client(), &req, "mock").await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "ok");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn value_error_reads_provider_shapes() {
+        let openai: Value =
+            serde_json::from_str(r#"{"error":{"message":"quota exceeded"}}"#).unwrap();
+        assert_eq!(value_error(&openai).as_deref(), Some("quota exceeded"));
+        let anthropic: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"type":"api_error","message":"overloaded"}}"#,
+        )
+        .unwrap();
+        assert_eq!(value_error(&anthropic).as_deref(), Some("overloaded"));
+        let ollama: Value = serde_json::from_str(r#"{"error":"model not found"}"#).unwrap();
+        assert_eq!(value_error(&ollama).as_deref(), Some("model not found"));
+        let ok: Value = serde_json::from_str(r#"{"error":null,"choices":[]}"#).unwrap();
+        assert!(value_error(&ok).is_none());
+    }
+
+    #[test]
+    fn encode_path_segment_leaves_plain_model_ids() {
+        assert_eq!(encode_path_segment("gemini-2.0-flash"), "gemini-2.0-flash");
+        assert_eq!(encode_path_segment("models/foo bar"), "models%2Ffoo%20bar");
+    }
+
+    fn openai_resolved(port: u16) -> Resolved {
+        Resolved {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            kind: Kind::OpenAi,
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: "sk-test".into(),
+            model: "gpt-test".into(),
+            temperature: None,
+            requires_key: true,
+        }
+    }
+
+    async fn serve_once(body: &str, status: &str) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = body.to_string();
+        let status = status.to_string();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap_or(0);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        (port, server)
+    }
+
+    #[tokio::test]
+    async fn openai_stream_surfaces_error_payload() {
+        let body = "data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n";
+        let (port, server) = serve_once(body, "200 OK").await;
+        let err = generate_openai_stream(&client(), &openai_resolved(port), "hi", &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.contains("quota exceeded"), "{err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_stream_reads_a_delta_without_a_trailing_newline() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}";
+        let (port, server) = serve_once(body, "200 OK").await;
+        let mut chunks = Vec::new();
+        let text = generate_openai_stream(&client(), &openai_resolved(port), "hi", &mut |delta| {
+            chunks.push(delta.to_string());
+        })
+        .await
+        .unwrap();
+        assert_eq!(text, "Hi");
+        assert_eq!(chunks, vec!["Hi".to_string()]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn openai_http_error_includes_provider_message() {
+        let body = "{\"error\":{\"message\":\"bad key\"}}";
+        let (port, server) = serve_once(body, "401 Unauthorized").await;
+        let err = generate_openai_stream(&client(), &openai_resolved(port), "hi", &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.contains("bad key"), "{err}");
+        assert!(err.contains("401"), "{err}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ollama_stream_surfaces_an_unterminated_error() {
+        let (port, server) = serve_once("{\"error\":\"model not found\"}", "200 OK").await;
+        let mut resolved = openai_resolved(port);
+        resolved.kind = Kind::Ollama;
+        let err = generate_ollama_stream(&client(), &resolved, "hi", &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.contains("model not found"), "{err}");
         server.await.unwrap();
     }
 }

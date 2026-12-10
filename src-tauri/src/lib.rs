@@ -347,6 +347,15 @@ fn show_preview_window(app: &tauri::AppHandle) {
         place_preview(&win, app);
         let _ = win.show();
         let _ = win.set_focus();
+        // macOS delivers key events only to the key window's *first
+        // responder*. Window-level set_focus() orders the HUD in front but
+        // leaves the first responder on the window itself, so ↵/Esc keydowns
+        // never reach the webview — only the Accept button (a mouse event,
+        // delivered by hit-test) worked. A WebviewWindow is AsRef to its inner
+        // webview; focusing that makes WKWebView the first responder, so the
+        // advertised ↵ Accept / Esc rules actually fire.
+        let wv: &tauri::webview::Webview<tauri::Wry> = win.as_ref();
+        let _ = wv.set_focus();
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "correctr"
-version = "0.1.0"
+version = "0.1.1"
 description = "AI text corrector & translator for macOS menu bar"
 authors = ["you"]
 edition = "2021"

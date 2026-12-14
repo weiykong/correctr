@@ -4,3 +4,5 @@ src-tauri/target/
 src-tauri/gen/
 *.log
 .DS_Store
+# Live-correction model (fetched by scripts/fetch-model.sh, ~378 MB — never commit)
+src-tauri/models/

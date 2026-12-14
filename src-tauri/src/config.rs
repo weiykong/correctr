@@ -45,6 +45,8 @@ pub struct Config {
     #[serde(default)]
     pub hotkey: String,
     #[serde(default)]
+    pub autorun: bool,
+    #[serde(default)]
     pub custom_providers: Vec<CustomProvider>,
     #[serde(default)]
     pub skills: Vec<Skill>,
@@ -52,6 +54,18 @@ pub struct Config {
     pub api_keys: HashMap<String, String>, // provider id -> key (600 perms on file)
     #[serde(default)]
     pub models: HashMap<String, Vec<String>>, // provider id -> known/fetched model ids
+    // ── Live correction (local model, corrects typos while typing) ──
+    /// Master switch. Opt-in like `autorun`: an always-on keystroke watcher
+    /// is a surprise, so the user has to ask for it — explicitly, in the tray.
+    #[serde(default)]
+    pub live_correction: bool,
+    /// Bundle ids where live correction never watches keystrokes
+    /// (password managers, terminals with sensitive input, …).
+    #[serde(default)]
+    pub live_excluded_apps: Vec<String>,
+    /// A single Backspace within this many ms after an auto-fix reverts it.
+    #[serde(default = "default_live_undo_window_ms")]
+    pub live_undo_window_ms: u64,
 }
 
 fn default_provider() -> String {
@@ -59,11 +73,20 @@ fn default_provider() -> String {
 }
 
 fn default_languages() -> Vec<String> {
-    vec!["French".into(), "English".into(), "Chinese".into(), "Spanish".into()]
+    vec![
+        "French".into(),
+        "English".into(),
+        "Chinese".into(),
+        "Spanish".into(),
+    ]
 }
 
 fn default_preview_before_replace() -> bool {
     true
+}
+
+fn default_live_undo_window_ms() -> u64 {
+    1500
 }
 
 impl Default for Config {
@@ -80,10 +103,16 @@ impl Default for Config {
             // the result on the clipboard is a surprise, not a safe default.
             auto_paste: true,
             hotkey: "Ctrl+Cmd+C".into(),
+            // Opt-in: a menu-bar app silently adding a LaunchAgent entry is a
+            // surprise, so the user has to ask for it.
+            autorun: false,
             custom_providers: Vec::new(),
             skills: default_skills(),
             api_keys: HashMap::new(),
             models: HashMap::new(),
+            live_correction: false,
+            live_excluded_apps: Vec::new(),
+            live_undo_window_ms: default_live_undo_window_ms(),
         }
     }
 }
@@ -213,8 +242,20 @@ mod tests {
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.provider, cfg.provider);
         assert_eq!(back.hotkey, cfg.hotkey);
+        assert_eq!(back.autorun, cfg.autorun);
         assert_eq!(back.languages, cfg.languages);
         assert_eq!(back.skills.len(), cfg.skills.len());
+    }
+
+    #[test]
+    fn autorun_is_opt_in_and_roundtrips() {
+        assert!(!Config::default().autorun);
+        let cfg = Config {
+            autorun: true,
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.autorun);
     }
 
     #[test]
@@ -223,5 +264,19 @@ mod tests {
         assert_eq!(cfg.provider, "gemini");
         assert_eq!(cfg.languages, default_languages());
         assert!(cfg.preview_before_replace);
+    }
+
+    #[test]
+    fn live_correction_is_opt_in_and_roundtrips() {
+        assert!(!Config::default().live_correction);
+        let cfg = Config {
+            live_correction: true,
+            live_excluded_apps: vec!["com.apple.Terminal".into()],
+            ..Config::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(back.live_correction);
+        assert_eq!(back.live_excluded_apps, vec!["com.apple.Terminal".to_string()]);
+        assert_eq!(back.live_undo_window_ms, 1500);
     }
 }

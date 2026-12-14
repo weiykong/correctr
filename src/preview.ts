@@ -175,7 +175,7 @@ function renderUI(): void {
         </div>
         <div class="footer-buttons">
           <button class="btn-mini-ghost" id="footer-cancel">Dismiss</button>
-          <button class="btn-mini-primary" id="footer-accept" ${isStreaming && !currentResult ? "disabled" : ""}>Accept</button>
+          <button class="btn-mini-primary" id="footer-accept" ${!currentResult.trim() ? "disabled" : ""}>Accept</button>
         </div>
       </div>
     </div>
@@ -205,7 +205,8 @@ window.addEventListener("keydown", (e) => {
   }
   if (e.key === "Enter") {
     e.preventDefault();
-    accept();
+    // Nothing to accept yet: the model is still thinking.
+    if (currentResult.trim()) accept();
     return;
   }
   if (MODIFIER_KEYS.has(e.key)) return;
@@ -216,6 +217,8 @@ window.addEventListener("keydown", (e) => {
 // Setup listeners for streaming & events
 async function initListeners() {
   await listen<PreviewData>("preview-start", (event) => {
+    // A new request supersedes whatever was on screen: reset the panel, so
+    // the diff never mixes two answers.
     originalText = event.payload.original || "";
     currentResult = event.payload.initial || "";
     isStreaming = event.payload.streaming ?? true;

@@ -17,6 +17,11 @@ interface CustomProvider {
   api_key: string;
   model: string;
 }
+interface HotkeyStatus {
+  hotkey: string;
+  registered: boolean;
+  accessibility: boolean;
+}
 interface Config {
   provider: string;
   openai_model: string;
@@ -27,6 +32,7 @@ interface Config {
   preview_before_replace: boolean;
   auto_paste: boolean;
   hotkey: string;
+  autorun: boolean;
   custom_providers: CustomProvider[];
   skills: Skill[];
   api_keys: Record<string, string>;
@@ -377,6 +383,19 @@ function tabGeneral(): string {
   return `
     <section class="section">
       <div class="section-head">
+        <div><h2>Startup</h2><p class="sub">Whether Correctr runs when you sign in.</p></div>
+      </div>
+      <div class="pref">
+        <div class="pref-text">
+          <div class="pref-title">Launch at login</div>
+          <div class="pref-desc">Adds Correctr to your login items. It starts as a menu-bar app, with no window.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="autorun" ${cfg.autorun ? "checked" : ""}><span class="slider"></span></label>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
         <div><h2>Behaviour</h2><p class="sub">How results reach the app you are typing in.</p></div>
       </div>
       <div class="pref">
@@ -406,8 +425,12 @@ function tabGeneral(): string {
         </div>
         <button class="btn ghost" id="save-hotkey">Update</button>
       </div>
-      <span class="hint" style="display:block;margin-top:9px;font-size:10.5px;color:var(--text-3)">
-        Requires Accessibility permission in System Settings → Privacy &amp; Security.
+      <span class="hint" id="hotkey-status" style="display:block;margin-top:9px;font-size:10.5px;color:var(--text-3)">
+        Checking…
+      </span>
+      <span class="hint" style="display:block;margin-top:4px;font-size:10.5px;color:var(--text-3)">
+        Binding the combo needs no permission; the ⌘C it sends needs Accessibility
+        (System Settings → Privacy &amp; Security).
       </span>
     </section>
 
@@ -591,14 +614,54 @@ function wire(): void {
       persist();
     });
     q<HTMLButtonElement>("#save-hotkey")?.addEventListener("click", () => {
-      invoke("set_hotkey", { hotkey: q<HTMLInputElement>("#hotkey")!.value.trim() })
-        .then(() => banner("ok", "Hotkey updated"))
+      const field = q<HTMLInputElement>("#hotkey")!;
+      invoke<string>("set_hotkey", { hotkey: field.value.trim() })
+        .then((combo) => {
+          cfg.hotkey = combo;
+          field.value = combo;
+          banner("ok", `Hotkey updated: ${combo}`);
+          refreshHotkeyStatus();
+        })
+        .catch((e) => {
+          // The combo was not saved — show what the plugin rejected.
+          banner("err", String(e));
+          refreshHotkeyStatus();
+        });
+    });
+
+    q<HTMLInputElement>("#autorun")?.addEventListener("change", (e) => {
+      const wanted = (e.target as HTMLInputElement).checked;
+      invoke<boolean>("set_autorun", { enabled: wanted })
+        .then((actual) => {
+          cfg.autorun = actual;
+          banner("ok", actual ? "Launch at login enabled" : "Launch at login disabled");
+        })
         .catch((e) => banner("err", String(e)));
     });
+
+    refreshHotkeyStatus();
+
     q<HTMLButtonElement>("#open-config")?.addEventListener("click", () => {
       invoke("reveal_config").catch(() => {});
     });
   }
+}
+
+// The tray shows a one-word status; Settings shows the reason. Registration can
+// succeed while the action is blocked, so both states are reported separately.
+function refreshHotkeyStatus(): void {
+  const el = document.querySelector<HTMLSpanElement>("#hotkey-status");
+  if (!el) return;
+  invoke<HotkeyStatus>("hotkey_status")
+    .then((s) => {
+      const bound = s.registered ? `${s.hotkey} registered` : `${s.hotkey || "no hotkey"} not registered`;
+      el.textContent = s.accessibility
+        ? bound
+        : `${bound} — Accessibility not granted, so the ⌘C it sends is blocked`;
+    })
+    .catch((e) => {
+      el.textContent = String(e);
+    });
 }
 
 // ── Render / persist ───────────────────────────────────────────────────
@@ -652,6 +715,7 @@ const FALLBACK: Config = {
   preview_before_replace: true,
   auto_paste: false,
   hotkey: "Ctrl+Cmd+C",
+  autorun: false,
   custom_providers: [],
   skills: [],
   api_keys: {},
@@ -660,8 +724,15 @@ const FALLBACK: Config = {
 
 shell();
 invoke<Config>("get_config")
-  .then((loaded) => {
+  .then(async (loaded) => {
     cfg = loaded;
+    // The login-item state can drift from the saved flag (entry removed by hand,
+    // or pointing at an older build), so show what macOS actually reports.
+    try {
+      cfg.autorun = await invoke<boolean>("get_autorun");
+    } catch {
+      /* keep the saved value if the check fails */
+    }
     render();
   })
   .catch((e) => {

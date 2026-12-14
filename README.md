@@ -12,15 +12,31 @@ Python *Smart Translator*, slimmer and with a native settings UI.
   (Accessibility `AXBoundsForRange`), below it by default, flipped above when there is no
   room, clamped to the monitor it belongs to
 - **Transient by design** — `↵` accepts and pastes, `Esc` dismisses, *any other key* or a
-  click anywhere else makes it disappear
+  click anywhere else makes it disappear. Dismissing also cancels the request, so a
+  preview you walked away from stops streaming (and stops billing)
 - **Global hotkey** `Ctrl+Cmd+C` — correct the selected text anywhere; the result is pasted
   back over the selection and kept on the clipboard
 - **Providers** — OpenAI, Gemini, Anthropic, plus **any OpenAI-compatible endpoint**
   (Together, Fireworks, vLLM, LM Studio, a company gateway…)
+- **Reasoning models stay quiet** — `<think>…</think>` blocks are stripped as they
+  stream, so a reasoning model never shows its scratchpad in the live diff
+- **One request at a time** — a new request supersedes the running one: the old
+  stream is cancelled and its result is discarded instead of racing the new one for
+  the clipboard
 - **Translate** — clipboard → any language, targets managed in settings
 - **Skills** — one-click clipboard actions (Token Saver, Debug Helper, Explain Code, Commit
   Message, JSON Cleaner) + your own
-- **Undo** — one click restores the previous clipboard
+- **Undo** — one click restores the previous clipboard. The hotkey path snapshots the
+  clipboard *before* its synthetic `⌘C` overwrites it, so your own clipboard content
+  survives the correction and a second undo brings it back
+- **Live correction** (opt-in, macOS) — a bundled Qwen3-0.6B model runs fully in-process
+  (llama.cpp, no server, no Ollama) and fixes single-word typos *as you type*: a
+  listen-only event tap watches for word boundaries, and a fix is applied only when the
+  model output is within a tight edit distance of the typed word. Tray toggle or
+  `Ctrl+Cmd+L`; per-app exclusions in config. Needs `scripts/fetch-model.sh` (~378 MB)
+- **Your clipboard is never silently eaten** — if a request fails or the preview is
+  dismissed, the content that was on the pasteboard before Correctr touched it is put
+  back (as long as you have not copied something else in the meantime)
 - Keys stay local: `~/Library/Application Support/Correctr/config.json` with `600` permissions
 
 Removed vs. the Python version: Playwright Gemini bridge, LLM-generated skill wizard,
@@ -43,8 +59,19 @@ npm run tauri dev
 
 ```bash
 npm install
+./scripts/fetch-model.sh   # live-correction model (~378 MB, git-ignored, bundled)
 npm run tauri build
 ```
+
+On this machine the Command Line Tools are partially broken (missing libc++ headers), so
+C++ builds need Homebrew's LLVM:
+
+```bash
+CC=/opt/homebrew/opt/llvm/bin/clang CXX=/opt/homebrew/opt/llvm/bin/clang++ npm run tauri build
+```
+
+Metal is off for now (`GGML_METAL=OFF` is forced in `vendor/llama-cpp-sys-2/build.rs`,
+marked "SPIKE PATCH"); live correction runs on CPU at ~265 ms per word on M1.
 
 Output: `src-tauri/target/release/bundle/macos/Correctr.app`
 
@@ -89,7 +116,10 @@ API key, model. It appears in the tray status line immediately.
   "hotkey": "Ctrl+Cmd+C",
   "custom_providers": [],
   "skills": [],
-  "api_keys": {}
+  "api_keys": {},
+  "live_correction": false,
+  "live_excluded_apps": [],
+  "live_undo_window_ms": 1500
 }
 ```
 
@@ -105,6 +135,7 @@ src-tauri/src/
   config.rs     — config schema, persistence (0600), skills
   providers.rs  — OpenAI / Anthropic / Gemini / Ollama wire clients (SSE streaming) + models
   engine.rs     — provider resolution, prompt templates
+  live.rs       — live correction: listen-only CGEventTap + in-process llama.cpp worker
 src/
   main.ts       — settings UI (vanilla TS + Vite), four panes
   preview.ts    — preview HUD: word diff, adaptive sizing, dismiss rules

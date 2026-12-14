@@ -9,10 +9,10 @@
 //   • worker thread — owns the llama.cpp model + context (not Send, so they
 //     live here and nowhere else). Drains the queue, keeps only the newest
 //     pending word (words that went stale while the model thought are dropped),
-//     runs greedy decoding (~265 ms mean on M1 CPU — measured by
+//     runs greedy decoding (~150–400 ms on M1 CPU — measured by
 //     correctr-live-spike, 2026-12-14), and applies the fix with the same
-//     synthetic-keyboard machinery the hotkey path uses: backspace ×N, paste
-//     the replacement from the clipboard, restore the clipboard.
+//     synthetic keystrokes: backspace ×N, then type the replacement (not a
+//     paste — smart paste in Cocoa apps drops the trailing space).
 //
 // Safety rails (all deliberate — this watches every keystroke system-wide):
 //   • Opt-in only (config `live_correction`, default false, tray toggle).
@@ -48,7 +48,6 @@ use llama_cpp_2::{
     token::LlamaToken,
 };
 
-use crate::keys::{self, VK_ANSI_V};
 use crate::{accessibility_granted, notify};
 
 /// Bundled model file name (fetched by scripts/fetch-model.sh).
@@ -60,8 +59,20 @@ const CG_EVENT_TAP_LOCATION: u32 = 0; // kCGHIDEventTap
 const CG_TAP_PLACE_HEAD: u32 = 0; // kCGHeadInsertEventTap
 const CG_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 const CG_EVENT_KEY_DOWN: i64 = 10; // kCGEventKeyDown
+/// Delivered whatever the mask says when macOS switches the tap off — after a
+/// slow callback, or on secure-input toggles. Left alone, the tap stays dead.
+const CG_EVENT_TAP_DISABLED_BY_TIMEOUT: i64 = 0xFFFF_FFFE;
+const CG_EVENT_TAP_DISABLED_BY_USER_INPUT: i64 = 0xFFFF_FFFF;
 const CG_KEYBOARD_EVENT_KEYCODE: i32 = 9; // kCGKeyboardEventKeycode
 const VK_BACKSPACE: u16 = 51; // kVK_Delete
+const VK_SPACE: u16 = 49;
+const VK_RETURN: u16 = 36;
+const VK_TAB: u16 = 48;
+const CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+/// kCGEventSourceUserData: our own synthetic keystrokes carry SYNTHETIC_MARK
+/// here, so the tap can ignore them instead of mistaking them for typing.
+const CG_EVENT_SOURCE_USER_DATA: i32 = 42;
+const SYNTHETIC_MARK: i64 = 0x00C0_4EC7;
 /// Command, option or control held ⇒ a shortcut chord, not typing. Ignore.
 const FLAG_CMD: u64 = 1 << 20;
 const FLAG_OPTION: u64 = 1 << 19;
@@ -89,6 +100,20 @@ extern "C" {
         actual_length: *mut u64,
         keyboard_translated_string: *mut u16,
     ) -> i32;
+    fn CGEventSourceCreate(state_id: i32) -> *mut std::ffi::c_void;
+    fn CGEventCreateKeyboardEvent(
+        source: *mut std::ffi::c_void,
+        keycode: u16,
+        key_down: bool,
+    ) -> *mut std::ffi::c_void;
+    fn CGEventKeyboardSetUnicodeString(
+        event: *mut std::ffi::c_void,
+        length: u64,
+        string: *const u16,
+    );
+    fn CGEventSetFlags(event: *mut std::ffi::c_void, flags: u64);
+    fn CGEventSetIntegerValueField(event: *mut std::ffi::c_void, field: i32, value: i64);
+    fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -104,22 +129,21 @@ extern "C" {
         source: *mut std::ffi::c_void,
         mode: *const std::ffi::c_void,
     );
-    fn CFRunLoopRun();
-    fn CFRunLoopStop(rl: *mut std::ffi::c_void);
+    fn CFRunLoopRunInMode(
+        mode: *const std::ffi::c_void,
+        seconds: f64,
+        return_after_source_handled: u8,
+    ) -> i32;
     fn CFRelease(cf: *mut std::ffi::c_void);
     static kCFRunLoopCommonModes: *const std::ffi::c_void;
+    static kCFRunLoopDefaultMode: *const std::ffi::c_void;
 }
 
 // ── Events crossing the tap → worker channel ───────────────────────────────
 
 enum LiveEvent {
-    /// A word finished at a boundary character. `context` holds the preceding
-    /// words (chronological, ≤6) so the model can use them for disambiguation.
-    WordCompleted {
-        word: String,
-        context: Vec<String>,
-        boundary: char,
-    },
+    /// A word finished at a boundary character.
+    WordCompleted { word: String, boundary: char },
     /// The user hit Backspace right after a fix — revert it.
     UndoRequested {
         original: String,
@@ -139,8 +163,6 @@ struct LastFix {
 /// Typing state, mutated only by the tap callback (single thread).
 struct WordState {
     word: String,
-    /// Recent finished words, oldest first, capped at 8.
-    context: Vec<String>,
     /// Keystrokes typed since the last boundary. Anything nonzero invalidates
     /// both a pending correction and the Backspace-undo window.
     chars_since_boundary: usize,
@@ -154,6 +176,8 @@ struct WordState {
 struct TapCtx {
     state: Mutex<WordState>,
     tx: Sender<LiveEvent>,
+    /// The CFMachPortRef of our tap (as usize), so the callback can re-enable it.
+    tap: std::sync::atomic::AtomicUsize,
 }
 
 /// Control block stored in AppState.
@@ -164,10 +188,6 @@ pub struct LiveControl {
     tx: Option<Sender<LiveEvent>>,
     tap_handle: Option<std::thread::JoinHandle<()>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
-    /// The tap thread publishes its CFRunLoopRef here (as a `usize` — raw
-    /// pointers are not Send, and LiveControl lives inside AppState) so
-    /// `stop` can break it out of CFRunLoopRun() from another thread.
-    runloop_slot: Mutex<Option<usize>>,
 }
 
 impl LiveControl {
@@ -178,7 +198,6 @@ impl LiveControl {
             tx: None,
             tap_handle: None,
             worker_handle: None,
-            runloop_slot: Mutex::new(None),
         }
     }
 }
@@ -256,7 +275,8 @@ fn max_dist(original: &str) -> usize {
 /// take the token closest to the typed word (within the distance budget) and
 /// reject everything else.
 fn extract_replacement(original: &str, output: &str) -> Option<String> {
-    let o: Vec<char> = original.chars().collect();
+    // Compare case-insensitively; match_case restores the typed casing.
+    let o: Vec<char> = original.to_lowercase().chars().collect();
     let budget = max_dist(original);
     let mut best: Option<(usize, String)> = None;
     for tok in output.split_whitespace() {
@@ -267,7 +287,10 @@ fn extract_replacement(original: &str, output: &str) -> Option<String> {
         if tok.is_empty() || tok == original {
             continue;
         }
-        let t: Vec<char> = tok.chars().collect();
+        if is_risky_rewrite(original, tok) {
+            continue;
+        }
+        let t: Vec<char> = tok.to_lowercase().chars().collect();
         let d = edit_distance(&o, &t);
         if d <= budget {
             let better = match &best {
@@ -279,21 +302,69 @@ fn extract_replacement(original: &str, output: &str) -> Option<String> {
             }
         }
     }
-    best.map(|(_, t)| t)
+    best.map(|(_, t)| match_case(original, &t))
 }
 
-fn build_prompt(context: &[String], word: &str) -> String {
-    let mut sentence = context.join(" ");
-    if !sentence.is_empty() {
-        sentence.push(' ');
+/// Edits that are one keystroke away but change a *real* word into another
+/// real word — the model does these with a valid input ("its" → "it's",
+/// "cant" → "can"). Never worth the risk while the user is typing.
+fn is_risky_rewrite(original: &str, candidate: &str) -> bool {
+    let strip = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c != '\'' && *c != '’')
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    // Only an apostrophe added/removed: a contraction choice, not a typo.
+    if strip(original) == strip(candidate) {
+        return true;
     }
-    sentence.push_str(word);
+    // Truncation to a prefix ("cant" → "can", "used" → "use") — unless what
+    // was cut is a doubled final letter, the classic key-repeat typo
+    // ("untill" → "until").
+    let (o, c) = (original.to_lowercase(), candidate.to_lowercase());
+    if c.len() < o.len() && o.starts_with(&c) {
+        let tail: Vec<char> = o[c.len()..].chars().collect();
+        let doubled = tail.len() == 1 && c.chars().last() == Some(tail[0]);
+        return !doubled;
+    }
+    false
+}
+
+/// Carry the typed word's capitalisation over to the replacement: the model
+/// lowercases ("Thsi" → "this"); an all-caps word stays all caps.
+fn match_case(original: &str, replacement: &str) -> String {
+    let letters: Vec<char> = original.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.len() > 1 && letters.iter().all(|c| c.is_uppercase()) {
+        return replacement.to_uppercase();
+    }
+    match (original.chars().next(), replacement.chars().next()) {
+        (Some(o), Some(r)) if o.is_uppercase() && r.is_lowercase() => {
+            let mut out: String = r.to_uppercase().collect();
+            out.push_str(&replacement[r.len_utf8()..]);
+            out
+        }
+        _ => replacement.to_string(),
+    }
+}
+
+/// A plain few-shot completion over the bare word. Measured against the
+/// bundled Qwen3-0.6B (correctr-live-spike/examples/wordprobe.rs, 2026-12-14):
+/// an instruction-style prompt ("Fix the LAST WORD of the sentence…") made the
+/// model echo every typo back unchanged — 0/12 fixed — while this form fixes
+/// 12/12 and leaves correct words and names alone, at ~150 ms. Sentence
+/// context made things worse (the model copied the examples' words), so the
+/// prompt carries the word only. Including the correct-word lines matters:
+/// they teach "unchanged" as a valid answer.
+fn build_prompt(word: &str) -> String {
     format!(
-        "Fix spelling mistakes in the LAST WORD of the sentence below. \
-         Change nothing else. Output ONLY that corrected word.\n\n\
-         Sentence: {sentence}\n\
-         Last word: {word}\n\
-         Corrected word:"
+        "Correct the spelling of each word.\n\
+         hte -> the\n\
+         house -> house\n\
+         becuase -> because\n\
+         running -> running\n\
+         adress -> address\n\
+         {word} ->"
     )
 }
 
@@ -325,10 +396,24 @@ extern "C" fn tap_callback(
     event: *mut std::ffi::c_void,
     refcon: *mut std::ffi::c_void,
 ) -> *mut std::ffi::c_void {
+    let ctx: &TapCtx = unsafe { &*(refcon as *const TapCtx) };
+    if event_type == CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let tap = ctx.tap.load(Ordering::SeqCst);
+        if tap != 0 {
+            unsafe { CGEventTapEnable(tap as *mut std::ffi::c_void, true) };
+            log::warn!("live: event tap was disabled by the system — re-enabled");
+        }
+        return event;
+    }
     if event_type != CG_EVENT_KEY_DOWN {
         return event;
     }
-    let ctx: &TapCtx = unsafe { &*(refcon as *const TapCtx) };
+    // Our own backspaces / retyped text: not the user's typing.
+    if unsafe { CGEventGetIntegerValueField(event, CG_EVENT_SOURCE_USER_DATA) } == SYNTHETIC_MARK {
+        return event;
+    }
     let flags = unsafe { CGEventGetFlags(event) };
     if flags & (FLAG_CMD | FLAG_OPTION | FLAG_CONTROL) != 0 {
         return event; // shortcut chord — not typing
@@ -380,21 +465,10 @@ extern "C" fn tap_callback(
             let finished = std::mem::take(&mut ws.word);
             if !finished.is_empty() {
                 if is_boundary(c) && word_qualifies(&finished) {
-                    let context: Vec<String> = ws
-                        .context
-                        .iter()
-                        .skip(ws.context.len().saturating_sub(6))
-                        .cloned()
-                        .collect();
                     let _ = ctx.tx.send(LiveEvent::WordCompleted {
-                        word: finished.clone(),
-                        context,
+                        word: finished,
                         boundary: c,
                     });
-                }
-                ws.context.push(finished);
-                if ws.context.len() > 8 {
-                    ws.context.remove(0);
                 }
             }
             ws.word.clear();
@@ -408,7 +482,7 @@ extern "C" fn tap_callback(
 
 fn spawn_tap_thread(
     tap_ctx: Arc<TapCtx>,
-    runloop_slot: Arc<Mutex<Option<usize>>>,
+    shutdown: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let refcon = Arc::into_raw(tap_ctx.clone()) as *mut std::ffi::c_void;
@@ -432,6 +506,7 @@ fn spawn_tap_thread(
             return;
         }
 
+        tap_ctx.tap.store(tap as usize, Ordering::SeqCst);
         let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null_mut(), tap, 0) };
         if source.is_null() {
             log::error!("live: no run-loop source for the event tap");
@@ -447,12 +522,15 @@ fn spawn_tap_thread(
             CFRelease(source);
             CGEventTapEnable(tap, true);
         }
-        // Publish so `stop` can break CFRunLoopRun() out from under us.
-        *runloop_slot.lock().unwrap() = Some(rl as usize);
-
         log::info!("live: event tap active (listen-only)");
-        unsafe { CFRunLoopRun() };
+        // Run in short slices and poll the shutdown flag rather than relying on
+        // CFRunLoopStop from another thread: a stop that arrives before the
+        // loop is actually running would otherwise be lost and hang forever.
+        while !shutdown.load(Ordering::SeqCst) {
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) };
+        }
 
+        tap_ctx.tap.store(0, Ordering::SeqCst);
         unsafe {
             CGEventTapEnable(tap, false);
             CFRelease(tap);
@@ -523,26 +601,21 @@ fn spawn_worker_thread(
         while !shutdown.load(Ordering::SeqCst) {
             // Collect pending events; keep only the newest (drop stale words —
             // by the time inference finishes, older words are old news).
-            let mut latest: Option<LiveEvent> = None;
-            loop {
-                match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(ev) => latest = Some(ev),
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-            let ev = match latest {
-                Some(ev) => ev,
-                None => continue,
+            // Wait for the first event (with a timeout so shutdown is noticed),
+            // then drain whatever else is already queued without waiting: a
+            // debounce here only spends the pause the user leaves after a word.
+            let mut ev = match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             };
+            while let Ok(newer) = rx.try_recv() {
+                ev = newer;
+            }
 
             match ev {
-                LiveEvent::WordCompleted {
-                    word,
-                    context,
-                    boundary,
-                } => {
-                    maybe_correct(&app, &tap_ctx, &mut ctx, &vocab, &word, &context, boundary);
+                LiveEvent::WordCompleted { word, boundary } => {
+                    maybe_correct(&app, &tap_ctx, &mut ctx, &vocab, &word, boundary);
                 }
                 LiveEvent::UndoRequested {
                     original,
@@ -550,16 +623,12 @@ fn spawn_worker_thread(
                     boundary,
                 } => {
                     log::info!("live: undo {replacement:?} -> {original:?}");
-                    apply_via_clipboard(
+                    apply_fix(
                         replacement.chars().count() + 1,
                         &format!("{original}{boundary}"),
                     );
                     if let Ok(mut ws) = tap_ctx.state.lock() {
                         ws.last_fix = None; // an undo must not offer another undo
-                        ws.context.push(original);
-                        if ws.context.len() > 8 {
-                            ws.context.remove(0);
-                        }
                     }
                 }
             }
@@ -575,7 +644,6 @@ fn maybe_correct(
     ctx: &mut llama_cpp_2::context::LlamaContext<'_>,
     vocab: &llama_cpp_2::vocab::LlamaVocab<'_>,
     word: &str,
-    context: &[String],
     boundary: char,
 ) {
     // App exclusion + frontmost re-check: the user may have switched apps while
@@ -593,10 +661,12 @@ fn maybe_correct(
 
     // If the user typed on since the word finished, leave their text alone.
     if tap_ctx.state.lock().unwrap().chars_since_boundary != 0 {
+        log::debug!("live: skip — typing resumed before inference");
         return;
     }
 
-    let prompt = build_prompt(context, word);
+    let t0 = Instant::now();
+    let prompt = build_prompt(word);
     let max_new = (word.chars().count() + 6).clamp(8, 24);
     let output = match generate(ctx, vocab, &prompt, max_new) {
         Some(o) => o,
@@ -605,19 +675,23 @@ fn maybe_correct(
 
     let replacement = match extract_replacement(word, &output) {
         Some(r) if r != word => r,
-        _ => return, // unchanged, or not within the edit-distance budget
+        _ => {
+            log::debug!("live: no fix ({} ms)", t0.elapsed().as_millis());
+            return; // unchanged, or not within the edit-distance budget
+        }
     };
 
     // Second staleness check, after inference (the common case: the user kept
     // typing while the model thought).
     if tap_ctx.state.lock().unwrap().chars_since_boundary != 0 {
+        log::debug!("live: skip — typing resumed during inference");
         return;
     }
 
     log::info!("live: {word:?} -> {replacement:?} (in {bundle})");
     // The word + the boundary char that already landed after it.
     let n_backspaces = word.chars().count() + 1;
-    apply_via_clipboard(n_backspaces, &format!("{replacement}{boundary}"));
+    apply_fix(n_backspaces, &format!("{replacement}{boundary}"));
 
     if let Ok(mut ws) = tap_ctx.state.lock() {
         ws.last_fix = Some(LastFix {
@@ -626,10 +700,6 @@ fn maybe_correct(
             boundary,
             at: Instant::now(),
         });
-        ws.context.push(replacement);
-        if ws.context.len() > 8 {
-            ws.context.remove(0);
-        }
     }
 }
 
@@ -679,22 +749,51 @@ fn generate(
 
 // ── Applying a fix with synthetic keystrokes ────────────────────────────────
 
-/// Backspace ×`n`, paste `text` from the clipboard, restore the clipboard.
-/// Same machinery as the hotkey path, kept local so live correction never
-/// fights the undo stack or the preview window.
-fn apply_via_clipboard(n_backspaces: usize, text: &str) {
-    let saved = crate::pasteboard::get_text();
-    crate::pasteboard::set_text(text);
+/// Backspace ×`n`, then *type* `text` as synthetic keystrokes.
+///
+/// Not a clipboard paste: Cocoa text views (Notes, TextEdit, Mail…) apply
+/// "smart paste" and trim the trailing space of pasted text, which glued the
+/// corrected word onto the next one. Typed characters are inserted verbatim,
+/// and the user's clipboard is never touched.
+fn apply_fix(n_backspaces: usize, text: &str) {
     for _ in 0..n_backspaces {
-        keys::press_key(VK_BACKSPACE);
-        std::thread::sleep(Duration::from_millis(2));
+        post_key(VK_BACKSPACE, None);
     }
-    keys::send_command_key(VK_ANSI_V);
-    std::thread::sleep(Duration::from_millis(150));
-    match saved {
-        Some(t) => crate::pasteboard::set_text(&t),
-        None => crate::pasteboard::set_text(""),
-    };
+    for c in text.chars() {
+        let code = match c {
+            ' ' => VK_SPACE,
+            '\n' => VK_RETURN,
+            '\t' => VK_TAB,
+            _ => 0,
+        };
+        let mut units = [0u16; 2];
+        post_key(code, Some(c.encode_utf16(&mut units)));
+    }
+}
+
+/// One marked keypress (down + up, no modifiers). With `text`, the event
+/// carries that Unicode string, which the receiving app inserts as typed.
+fn post_key(keycode: u16, text: Option<&[u16]>) {
+    unsafe {
+        let src = CGEventSourceCreate(CG_EVENT_SOURCE_STATE_PRIVATE);
+        for down in [true, false] {
+            let ev = CGEventCreateKeyboardEvent(src, keycode, down);
+            if ev.is_null() {
+                continue;
+            }
+            CGEventSetFlags(ev, 0);
+            CGEventSetIntegerValueField(ev, CG_EVENT_SOURCE_USER_DATA, SYNTHETIC_MARK);
+            if let Some(t) = text {
+                CGEventKeyboardSetUnicodeString(ev, t.len() as u64, t.as_ptr());
+            }
+            CGEventPost(CG_EVENT_TAP_LOCATION, ev);
+            CFRelease(ev);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+    }
 }
 
 // ── Public control API ──────────────────────────────────────────────────────
@@ -730,22 +829,23 @@ pub fn start(app: &tauri::AppHandle) {
     }
 
     let (tx, rx) = mpsc::channel();
-    ctrl.shutdown.store(false, Ordering::SeqCst);
+    // A fresh flag per run: threads from a previous run may still be winding
+    // down (stop does not wait for them), and must keep seeing `true`.
+    ctrl.shutdown = Arc::new(AtomicBool::new(false));
     ctrl.tx = Some(tx.clone());
 
     let tap_ctx = Arc::new(TapCtx {
         state: Mutex::new(WordState {
             word: String::new(),
-            context: Vec::new(),
             chars_since_boundary: 0,
             last_fix: None,
             undo_window_ms: state.config.lock().unwrap().live_undo_window_ms,
         }),
         tx: tx.clone(),
+        tap: std::sync::atomic::AtomicUsize::new(0),
     });
 
-    let runloop_slot = Arc::new(Mutex::new(None));
-    let tap_handle = spawn_tap_thread(tap_ctx.clone(), runloop_slot.clone());
+    let tap_handle = spawn_tap_thread(tap_ctx.clone(), ctrl.shutdown.clone());
     let worker_handle = spawn_worker_thread(app.clone(), rx, ctrl.shutdown.clone(), tap_ctx);
 
     ctrl.tap_handle = Some(tap_handle);
@@ -763,21 +863,23 @@ pub fn stop(app: &tauri::AppHandle) {
     }
     ctrl.running = false;
     ctrl.shutdown.store(true, Ordering::SeqCst);
-    let rl = ctrl.runloop_slot.lock().unwrap().take();
+    ctrl.tx = None;
     let tap = ctrl.tap_handle.take();
     let worker = ctrl.worker_handle.take();
-    drop(ctrl); // never join while holding the state lock
+    drop(ctrl);
 
-    if let Some(rl) = rl {
-        unsafe { CFRunLoopStop(rl as *mut std::ffi::c_void) };
-    }
-    if let Some(t) = tap {
-        let _ = t.join();
-    }
-    if let Some(w) = worker {
-        let _ = w.join();
-    }
-    log::info!("live: stopped");
+    // Never join on the caller's thread: this runs from the tray menu / hotkey
+    // on the main thread, and the worker may be mid model-load or inference
+    // for seconds. Both threads exit on their own once they see the flag.
+    std::thread::spawn(move || {
+        if let Some(t) = tap {
+            let _ = t.join();
+        }
+        if let Some(w) = worker {
+            let _ = w.join();
+        }
+        log::info!("live: stopped");
+    });
 }
 
 /// Tray-menu / kill-hotkey entry point: flip the saved flag, start or stop,
@@ -871,6 +973,14 @@ mod tests {
         );
         // Length runaway is rejected by the budget.
         assert_eq!(extract_replacement("cat", "catastrophically"), None);
+        // Real-word rewrites the model makes on valid input are refused.
+        assert_eq!(extract_replacement("its", "it's"), None);
+        assert_eq!(extract_replacement("cant", "can"), None);
+        // …but a genuine deletion typo still goes through.
+        assert_eq!(extract_replacement("untill", "until").as_deref(), Some("until"));
+        // Capitalisation of the typed word is kept.
+        assert_eq!(extract_replacement("Thsi", "this").as_deref(), Some("This"));
+        assert_eq!(extract_replacement("TEH", "the").as_deref(), Some("THE"));
         // Punctuation around the token is stripped.
         assert_eq!(
             extract_replacement("quik", "\"quick,\"").as_deref(),
@@ -880,8 +990,7 @@ mod tests {
 
     #[test]
     fn prompt_contains_the_target_word() {
-        let p = build_prompt(&["the".to_string(), "lazy".to_string()], "dog");
-        assert!(p.contains("the lazy dog"));
-        assert!(p.contains("Last word: dog"));
+        let p = build_prompt("dgo");
+        assert!(p.ends_with("\ndgo ->"));
     }
 }

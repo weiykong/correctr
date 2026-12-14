@@ -945,28 +945,6 @@ mod keys {
             }
         }
     }
-
-    /// Post a bare keypress (down+up, no modifiers) from a private event
-    /// source — used for backspacing in live correction.
-    pub fn press_key(keycode: u16) {
-        unsafe {
-            let src = CGEventSourceCreate(STATE_PRIVATE);
-            let post = |down: bool| {
-                let ev = CGEventCreateKeyboardEvent(src, keycode, down);
-                if !ev.is_null() {
-                    CGEventSetFlags(ev, 0);
-                    CGEventPost(HID_EVENT_TAP, ev);
-                    CFRelease(ev);
-                }
-            };
-            post(true);
-            std::thread::sleep(Duration::from_millis(2));
-            post(false);
-            if !src.is_null() {
-                CFRelease(src);
-            }
-        }
-    }
 }
 
 /// Show a short status text next to the tray icon — the only feedback that

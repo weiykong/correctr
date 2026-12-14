@@ -80,6 +80,13 @@ an app whose bundle seal is invalid makes the *whole* Accessibility pane in Syst
 hang, and cargo's linker-only signature is not a valid bundle signature. Verify after
 installing with `codesign -v --deep --strict /Applications/Correctr.app`.
 
+Model resource layout: keep `"resources": ["models"]` (directory form) so the model lands
+at `Contents/Resources/models/Qwen3-0.6B-Q4_K_M.gguf`. A `source → target` map flattens it
+to a file named `Resources/models`, which the app never looks for. And if you ever change
+the layout, delete the stale `target/{debug,release}/models` copy first — tauri-build
+re-copies resources into the target root on every build-script run with a non-recursive
+`create_dir`, and a leftover file makes it die with `File exists (os error 17)`.
+
 Grant **Accessibility** on first launch (hotkey, ⌘C/⌘V synthesis and the selection anchor all
 need it): System Settings → Privacy & Security → Accessibility. Because the signature is
 ad-hoc, every rebuild changes the cdhash and macOS drops the grant — re-tick it after

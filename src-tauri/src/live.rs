@@ -207,6 +207,9 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '\'' || c == '-' || c == '’'
 }
 
+/// Damerau-Levenshtein distance — adjacent transpositions count as ONE edit,
+/// so "teh"→"the" and "recieve"→"receive" are single edits, while a genuine
+/// rewording like "the"→"there" is two.
 fn edit_distance(a: &[char], b: &[char]) -> usize {
     let (na, nb) = (a.len(), b.len());
     if na == 0 {
@@ -215,24 +218,37 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
     if nb == 0 {
         return na;
     }
-    let mut prev: Vec<usize> = (0..=nb).collect();
-    let mut cur = vec![0usize; nb + 1];
+    let mut d = vec![vec![0usize; nb + 1]; na + 1];
+    for i in 0..=na {
+        d[i][0] = i;
+    }
+    for j in 0..=nb {
+        d[0][j] = j;
+    }
     for i in 1..=na {
-        cur[0] = i;
         for j in 1..=nb {
             let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
         }
-        std::mem::swap(&mut prev, &mut cur);
     }
-    prev[nb]
+    d[na][nb]
 }
 
 /// The maximum edit distance a "correction" may have from the typed word.
-/// Tight on purpose: this is the difference between fixing `quik` and
-/// silently rewording `the` into `there`.
+/// Tight on purpose: one edit for short words, two for longer ones. This is
+/// the difference between fixing `quik` and silently rewording `the` into
+/// `there`.
 fn max_dist(original: &str) -> usize {
-    (original.chars().count() / 3).max(2)
+    if original.chars().count() < 6 {
+        1
+    } else {
+        2
+    }
 }
 
 /// Pull the single-word replacement out of the model output. The model is
@@ -830,6 +846,11 @@ mod tests {
         assert_eq!(edit_distance(&c("kitten"), &c("sitting")), 3);
         assert_eq!(edit_distance(&c("abc"), &c("abc")), 0);
         assert_eq!(edit_distance(&c(""), &c("ab")), 2);
+        // Adjacent transpositions count as one edit (Damerau).
+        assert_eq!(edit_distance(&c("teh"), &c("the")), 1);
+        assert_eq!(edit_distance(&c("recieve"), &c("receive")), 1);
+        // …but a rewording does not.
+        assert_eq!(edit_distance(&c("the"), &c("there")), 2);
     }
 
     #[test]

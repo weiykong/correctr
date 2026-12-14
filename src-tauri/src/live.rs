@@ -164,9 +164,10 @@ pub struct LiveControl {
     tx: Option<Sender<LiveEvent>>,
     tap_handle: Option<std::thread::JoinHandle<()>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
-    /// The tap thread publishes its CFRunLoopRef here so `stop` can break it
-    /// out of CFRunLoopRun() from another thread.
-    runloop_slot: Mutex<Option<*mut std::ffi::c_void>>,
+    /// The tap thread publishes its CFRunLoopRef here (as a `usize` — raw
+    /// pointers are not Send, and LiveControl lives inside AppState) so
+    /// `stop` can break it out of CFRunLoopRun() from another thread.
+    runloop_slot: Mutex<Option<usize>>,
 }
 
 impl LiveControl {
@@ -391,7 +392,7 @@ extern "C" fn tap_callback(
 
 fn spawn_tap_thread(
     tap_ctx: Arc<TapCtx>,
-    runloop_slot: Arc<Mutex<Option<*mut std::ffi::c_void>>>,
+    runloop_slot: Arc<Mutex<Option<usize>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let refcon = Arc::into_raw(tap_ctx.clone()) as *mut std::ffi::c_void;
@@ -431,7 +432,7 @@ fn spawn_tap_thread(
             CGEventTapEnable(tap, true);
         }
         // Publish so `stop` can break CFRunLoopRun() out from under us.
-        *runloop_slot.lock().unwrap() = Some(rl);
+        *runloop_slot.lock().unwrap() = Some(rl as usize);
 
         log::info!("live: event tap active (listen-only)");
         unsafe { CFRunLoopRun() };
@@ -441,7 +442,9 @@ fn spawn_tap_thread(
             CFRelease(tap);
         }
         // Reclaim the leaked refcon; the worker's Arc (if any) keeps TapCtx alive.
-        drop(Arc::from_raw(refcon));
+        unsafe {
+            drop(Arc::from_raw(refcon));
+        }
         log::info!("live: event tap stopped");
     })
 }
@@ -566,8 +569,8 @@ fn maybe_correct(
         None => return,
     };
     {
-        let cfg = app.state::<crate::AppState>().config.lock().unwrap();
-        if cfg.live_excluded_apps.iter().any(|id| id == &bundle) {
+        let st = app.state::<crate::AppState>();
+        if st.config.lock().unwrap().live_excluded_apps.iter().any(|id| id == &bundle) {
             return;
         }
     }
@@ -636,7 +639,7 @@ fn generate(
 
     let mut gen: Vec<LlamaToken> = Vec::new();
     for step in 0..max_new {
-        let tda = ctx.token_data_array();
+        let mut tda = ctx.token_data_array();
         let tok = tda.sample_token_greedy();
         if vocab.is_eog(tok) {
             break;
@@ -675,7 +678,7 @@ fn apply_via_clipboard(n_backspaces: usize, text: &str) {
     match saved {
         Some(t) => crate::pasteboard::set_text(&t),
         None => crate::pasteboard::set_text(""),
-    }
+    };
 }
 
 // ── Public control API ──────────────────────────────────────────────────────
@@ -683,15 +686,13 @@ fn apply_via_clipboard(n_backspaces: usize, text: &str) {
 /// Start watching keystrokes. Reverts the config flag (and refreshes the tray)
 /// when a precondition is missing, so the tray never lies about the state.
 pub fn start(app: &tauri::AppHandle) {
-    let state = app.state::<crate::AppState>();
-
     if !accessibility_granted() {
         notify(
             app,
             "Live correction",
             "Accessibility permission is required. Grant it, then toggle Live Correction on again.",
         );
-        revert_flag(app, &state);
+        revert_flag(app);
         return;
     }
     if model_path(app).is_none() {
@@ -702,10 +703,11 @@ pub fn start(app: &tauri::AppHandle) {
                 "Run scripts/fetch-model.sh to download {MODEL_FILE}, then toggle it on again."
             ),
         );
-        revert_flag(app, &state);
+        revert_flag(app);
         return;
     }
 
+    let state = app.state::<crate::AppState>();
     let mut ctrl = state.live.lock().unwrap();
     if ctrl.running {
         return;
@@ -751,7 +753,7 @@ pub fn stop(app: &tauri::AppHandle) {
     drop(ctrl); // never join while holding the state lock
 
     if let Some(rl) = rl {
-        unsafe { CFRunLoopStop(rl) };
+        unsafe { CFRunLoopStop(rl as *mut std::ffi::c_void) };
     }
     if let Some(t) = tap {
         let _ = t.join();
@@ -783,8 +785,9 @@ pub fn toggle(app: &tauri::AppHandle) {
     crate::refresh_tray(app);
 }
 
-fn revert_flag(app: &tauri::AppHandle, state: &tauri::State<'_, crate::AppState>) {
-    let mut cfg = state.config.lock().unwrap();
+fn revert_flag(app: &tauri::AppHandle) {
+    let st = app.state::<crate::AppState>();
+    let mut cfg = st.config.lock().unwrap();
     cfg.live_correction = false;
     if let Err(e) = crate::config::save(&cfg) {
         log::error!("live: reverting config: {e}");

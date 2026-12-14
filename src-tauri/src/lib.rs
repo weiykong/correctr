@@ -2210,6 +2210,8 @@ mod generation_tests {
             requests: RequestTracker::default(),
             inflight: Mutex::new(None),
             clipboard: Mutex::new(super::ClipboardGuard::default()),
+            #[cfg(target_os = "macos")]
+            live: Mutex::new(super::live::LiveControl::new()),
         }
     }
 

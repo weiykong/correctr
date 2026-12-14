@@ -40,12 +40,8 @@ use std::time::{Duration, Instant};
 use tauri::Manager;
 
 use llama_cpp_2::{
-    context::params::LlamaContextParams,
-    llama_backend::LlamaBackend,
-    llama_batch::LlamaBatch,
-    model::params::LlamaModelParams,
-    model::LlamaModel,
-    token::LlamaToken,
+    context::params::LlamaContextParams, llama_backend::LlamaBackend, llama_batch::LlamaBatch,
+    model::params::LlamaModelParams, model::LlamaModel, token::LlamaToken,
 };
 
 use crate::{accessibility_granted, notify};
@@ -78,8 +74,12 @@ const FLAG_CMD: u64 = 1 << 20;
 const FLAG_OPTION: u64 = 1 << 19;
 const FLAG_CONTROL: u64 = 1 << 18;
 
-type TapCallback =
-    extern "C" fn(*mut std::ffi::c_void, i64, *mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+type TapCallback = extern "C" fn(
+    *mut std::ffi::c_void,
+    i64,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -209,7 +209,7 @@ impl LiveControl {
 /// and CJK never qualify.
 fn word_qualifies(w: &str) -> bool {
     let n = w.chars().count();
-    if n < 3 || n > 24 {
+    if !(3..=24).contains(&n) {
         return false;
     }
     w.chars()
@@ -238,11 +238,11 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
         return na;
     }
     let mut d = vec![vec![0usize; nb + 1]; na + 1];
-    for i in 0..=na {
-        d[i][0] = i;
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
     }
-    for j in 0..=nb {
-        d[0][j] = j;
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=na {
         for j in 1..=nb {
@@ -281,9 +281,8 @@ fn extract_replacement(original: &str, output: &str) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
     for tok in output.split_whitespace() {
         // Strip surrounding punctuation, keep the word-ish core.
-        let tok = tok.trim_matches(|c: char| {
-            !(c.is_alphanumeric() || c == '\'' || c == '-' || c == '’')
-        });
+        let tok =
+            tok.trim_matches(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-' || c == '’'));
         if tok.is_empty() || tok == original {
             continue;
         }
@@ -325,7 +324,7 @@ fn is_risky_rewrite(original: &str, candidate: &str) -> bool {
     let (o, c) = (original.to_lowercase(), candidate.to_lowercase());
     if c.len() < o.len() && o.starts_with(&c) {
         let tail: Vec<char> = o[c.len()..].chars().collect();
-        let doubled = tail.len() == 1 && c.chars().last() == Some(tail[0]);
+        let doubled = tail.len() == 1 && c.ends_with(tail[0]);
         return !doubled;
     }
     false
@@ -463,13 +462,11 @@ extern "C" fn tap_callback(
         } else {
             // Word finished (or junk between words): flush.
             let finished = std::mem::take(&mut ws.word);
-            if !finished.is_empty() {
-                if is_boundary(c) && word_qualifies(&finished) {
-                    let _ = ctx.tx.send(LiveEvent::WordCompleted {
-                        word: finished,
-                        boundary: c,
-                    });
-                }
+            if !finished.is_empty() && is_boundary(c) && word_qualifies(&finished) {
+                let _ = ctx.tx.send(LiveEvent::WordCompleted {
+                    word: finished,
+                    boundary: c,
+                });
             }
             ws.word.clear();
             ws.chars_since_boundary = 0;
@@ -501,7 +498,7 @@ fn spawn_tap_thread(
         if tap.is_null() {
             log::error!("live: CGEventTapCreate failed — is Accessibility granted?");
             unsafe {
-                drop(Arc::from_raw(refcon));
+                drop(Arc::from_raw(refcon as *const TapCtx));
             }
             return;
         }
@@ -512,7 +509,7 @@ fn spawn_tap_thread(
             log::error!("live: no run-loop source for the event tap");
             unsafe {
                 CFRelease(tap);
-                drop(Arc::from_raw(refcon));
+                drop(Arc::from_raw(refcon as *const TapCtx));
             }
             return;
         }
@@ -537,7 +534,7 @@ fn spawn_tap_thread(
         }
         // Reclaim the leaked refcon; the worker's Arc (if any) keeps TapCtx alive.
         unsafe {
-            drop(Arc::from_raw(refcon));
+            drop(Arc::from_raw(refcon as *const TapCtx));
         }
         log::info!("live: event tap stopped");
     })
@@ -570,28 +567,37 @@ fn spawn_worker_thread(
         let backend = match LlamaBackend::init() {
             Ok(b) => b,
             Err(e) => {
-                notify(&app, "Live correction", &format!("Failed to init llama backend: {e}"));
+                notify(
+                    &app,
+                    "Live correction",
+                    &format!("Failed to init llama backend: {e}"),
+                );
                 return;
             }
         };
-        let model = match LlamaModel::load_from_file(
-            &backend,
-            &model_path,
-            &LlamaModelParams::default(),
-        ) {
-            Ok(m) => m,
-            Err(e) => {
-                notify(&app, "Live correction", &format!("Failed to load model: {e}"));
-                return;
-            }
-        };
+        let model =
+            match LlamaModel::load_from_file(&backend, &model_path, &LlamaModelParams::default()) {
+                Ok(m) => m,
+                Err(e) => {
+                    notify(
+                        &app,
+                        "Live correction",
+                        &format!("Failed to load model: {e}"),
+                    );
+                    return;
+                }
+            };
         let mut ctx = match model.new_context(
             &backend,
             LlamaContextParams::default().with_n_ctx(NonZeroU32::new(1024)),
         ) {
             Ok(c) => c,
             Err(e) => {
-                notify(&app, "Live correction", &format!("Failed to create context: {e}"));
+                notify(
+                    &app,
+                    "Live correction",
+                    &format!("Failed to create context: {e}"),
+                );
                 return;
             }
         };
@@ -654,7 +660,14 @@ fn maybe_correct(
     };
     {
         let st = app.state::<crate::AppState>();
-        if st.config.lock().unwrap().live_excluded_apps.iter().any(|id| id == &bundle) {
+        if st
+            .config
+            .lock()
+            .unwrap()
+            .live_excluded_apps
+            .iter()
+            .any(|id| id == &bundle)
+        {
             return;
         }
     }
@@ -958,7 +971,10 @@ mod tests {
     #[test]
     fn replacement_extraction_is_conservative() {
         // Direct single-word answers.
-        assert_eq!(extract_replacement("quik", "quick").as_deref(), Some("quick"));
+        assert_eq!(
+            extract_replacement("quik", "quick").as_deref(),
+            Some("quick")
+        );
         assert_eq!(extract_replacement("cafe", "café").as_deref(), Some("café"));
         // No change → nothing to apply.
         assert_eq!(extract_replacement("the", "the"), None);
@@ -977,7 +993,10 @@ mod tests {
         assert_eq!(extract_replacement("its", "it's"), None);
         assert_eq!(extract_replacement("cant", "can"), None);
         // …but a genuine deletion typo still goes through.
-        assert_eq!(extract_replacement("untill", "until").as_deref(), Some("until"));
+        assert_eq!(
+            extract_replacement("untill", "until").as_deref(),
+            Some("until")
+        );
         // Capitalisation of the typed word is kept.
         assert_eq!(extract_replacement("Thsi", "this").as_deref(), Some("This"));
         assert_eq!(extract_replacement("TEH", "the").as_deref(), Some("THE"));

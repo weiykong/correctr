@@ -276,7 +276,10 @@ mod tests {
         };
         let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(back.live_correction);
-        assert_eq!(back.live_excluded_apps, vec!["com.apple.Terminal".to_string()]);
+        assert_eq!(
+            back.live_excluded_apps,
+            vec!["com.apple.Terminal".to_string()]
+        );
         assert_eq!(back.live_undo_window_ms, 1500);
     }
 }

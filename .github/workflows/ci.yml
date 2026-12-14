@@ -29,6 +29,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      # The live-correction model (~378 MB) is git-ignored but listed as a
+      # bundle resource; tauri-build only needs the directory to exist.
+      - run: mkdir -p src-tauri/models
       # --all-targets lints the test code too: without it a lint in a #[cfg(test)]
       # module slips through and only shows up locally.
       - working-directory: src-tauri

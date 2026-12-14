@@ -207,7 +207,13 @@ pub fn run() {
             // Accessibility grant and the model file and reverts the flag
             // (with a notification) when either is missing.
             #[cfg(target_os = "macos")]
-            if app.state::<AppState>().config.lock().unwrap().live_correction {
+            if app
+                .state::<AppState>()
+                .config
+                .lock()
+                .unwrap()
+                .live_correction
+            {
                 live::start(&handle);
             }
 
@@ -396,7 +402,7 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     items.push(&sep3);
     items.push(&quit_item);
 
-    Ok(Menu::with_items(app, &items)?)
+    Menu::with_items(app, &items)
 }
 
 fn short_model(model: &str) -> String {

@@ -3,11 +3,7 @@ use crate::providers::{self, Kind, Resolved};
 use std::env;
 
 pub fn resolve(cfg: &Config) -> Resolved {
-    if let Some(custom) = cfg
-        .custom_providers
-        .iter()
-        .find(|c| c.id == cfg.provider)
-    {
+    if let Some(custom) = cfg.custom_providers.iter().find(|c| c.id == cfg.provider) {
         return Resolved {
             id: custom.id.clone(),
             name: custom.name.clone(),
@@ -109,7 +105,13 @@ mod tests {
     #[test]
     fn custom_provider_is_resolved_as_openai_compatible() {
         let mut cfg = Config::default();
-        let p = add_custom_provider(&mut cfg, "My Gateway".into(), "https://gw.example/v1/".into(), "k1".into(), "m1".into());
+        let p = add_custom_provider(
+            &mut cfg,
+            "My Gateway".into(),
+            "https://gw.example/v1/".into(),
+            "k1".into(),
+            "m1".into(),
+        );
         assert_eq!(p.id, "my-gateway");
         assert_eq!(p.base_url, "https://gw.example/v1");
         cfg.provider = p.id.clone();
@@ -122,16 +124,30 @@ mod tests {
     #[test]
     fn duplicate_custom_names_get_unique_ids() {
         let mut cfg = Config::default();
-        let a = add_custom_provider(&mut cfg, "Local".into(), "http://x".into(), "k".into(), "m".into());
-        let b = add_custom_provider(&mut cfg, "Local".into(), "http://y".into(), "k".into(), "m".into());
+        let a = add_custom_provider(
+            &mut cfg,
+            "Local".into(),
+            "http://x".into(),
+            "k".into(),
+            "m".into(),
+        );
+        let b = add_custom_provider(
+            &mut cfg,
+            "Local".into(),
+            "http://y".into(),
+            "k".into(),
+            "m".into(),
+        );
         assert_eq!(a.id, "local");
         assert_eq!(b.id, "local-2");
     }
 
     #[test]
     fn preset_uses_configured_key_and_default_model() {
-        let mut cfg = Config::default();
-        cfg.provider = "anthropic".into();
+        let mut cfg = Config {
+            provider: "anthropic".into(),
+            ..Config::default()
+        };
         cfg.api_keys.insert("anthropic".into(), "sk-ant".into());
         let r = resolve(&cfg);
         assert_eq!(r.kind, Kind::Anthropic);

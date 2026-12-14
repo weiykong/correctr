@@ -8,13 +8,20 @@ mod providers;
 #[cfg(target_os = "macos")]
 mod ax;
 
+/// Live correction — in-process model fixing typos while typing (macOS only:
+/// CGEventTap observation + bundled llama.cpp).
+#[cfg(target_os = "macos")]
+mod live;
+
 use config::Config;
-use std::sync::Mutex;
-use tauri::tray::TrayIconBuilder;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -24,6 +31,84 @@ pub struct AppState {
     /// Bundle id of the app that was frontmost when the request started — the
     /// place the result has to be pasted back into.
     pub target_app: Mutex<Option<String>>,
+    /// Tracks which request is the current one.
+    pub requests: RequestTracker,
+    /// The request that is currently streaming, so a new request — or a
+    /// dismissal — can abort it instead of leaving it running (and billing).
+    pub inflight: Mutex<Option<Inflight>>,
+    /// The clipboard as it was before the current request touched it.
+    pub clipboard: Mutex<ClipboardGuard>,
+    /// Live-correction control block (macOS only — the module is cfg-gated).
+    #[cfg(target_os = "macos")]
+    pub live: Mutex<live::LiveControl>,
+}
+
+/// The request that is currently running.
+pub struct Inflight {
+    /// Which request this is.
+    pub generation: u64,
+    /// Set when the request is cancelled. The task checks it at every step,
+    /// so a request that is cancelled before its handle could be parked still
+    /// stops.
+    pub cancelled: Arc<AtomicBool>,
+    /// The running task, parked as soon as it exists.
+    pub handle: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+/// Which request is the current one.
+///
+/// Two overlapping requests would race for the clipboard and interleave their
+/// chunks in the same HUD, so every request gets a number and everything
+/// belonging to an older one is discarded.
+#[derive(Default)]
+pub struct RequestTracker {
+    generation: AtomicU64,
+}
+
+impl RequestTracker {
+    /// Start a new request and retire the previous one.
+    pub fn begin(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Retire the current request, so nothing it produces is applied.
+    pub fn retire(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Retire the current request, but only if it is still the given one —
+    /// a newer request must not be cancelled by an older one's cleanup.
+    pub fn retire_if_current(&self, generation: u64) {
+        if self.is_current(generation) {
+            self.retire();
+        }
+    }
+
+    /// Is this request still the one the user is waiting for?
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// The generation of the current request.
+    pub fn current(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+}
+
+/// The pasteboard state of the request in flight.
+///
+/// The hotkey path copies the selection onto the pasteboard to read it, which
+/// destroys whatever the user had there.
+#[derive(Clone, Default)]
+pub struct ClipboardGuard {
+    /// Clipboard content before Correctr touched the pasteboard at all.
+    pub previous: Option<String>,
+    /// The content the result ends up replacing: the copied selection, or the
+    /// clipboard text that was corrected.
+    pub replaced: Option<String>,
+    /// Text Correctr itself copied onto the pasteboard. Only set on the paths
+    /// that actually wrote to it.
+    pub copied: Option<String>,
 }
 
 pub fn run() {
@@ -41,6 +126,11 @@ pub fn run() {
             config: Mutex::new(config::load()),
             undo_stack: Mutex::new(Vec::new()),
             target_app: Mutex::new(None),
+            requests: RequestTracker::default(),
+            inflight: Mutex::new(None),
+            clipboard: Mutex::new(ClipboardGuard::default()),
+            #[cfg(target_os = "macos")]
+            live: Mutex::new(live::LiveControl::new()),
         })
         .setup(|app| {
             // Menu-bar only: no Dock icon — the tray is the app's whole presence.
@@ -60,24 +150,40 @@ pub fn run() {
             });
 
             // ── Global hotkey ──────────────────────────────────────────
-            // NOTE: on macOS the event tap needs Accessibility permission;
-            // without it registration can succeed but never fire. We check
-            // that up front and guide the user from the tray.
-            let h = app.handle().clone();
+            // Registering the combo is Carbon `RegisterEventHotKey` — no
+            // permission needed. What needs Accessibility is the synthetic ⌘C
+            // the handler posts afterwards, so a hotkey can be bound and still
+            // do nothing until the grant is in. We check both up front.
             // Register from config, not a hardcoded default — a combo saved in
-            // Settings must survive a restart.
-            let initial_hotkey = normalize_hotkey(&app.state::<AppState>().config.lock().unwrap().hotkey);
-            let hotkey_res = app.global_shortcut().on_shortcut(
-                if initial_hotkey.is_empty() { "ctrl+cmd+c" } else { initial_hotkey.as_str() },
-                move |_app, _sc, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        hotkey_correct(h.clone());
-                    }
-                },
-            );
-            if let Err(e) = hotkey_res {
-                log::error!("hotkey registration failed: {e}");
-                set_status(&handle, "✗ hotkey");
+            // Settings must survive a restart. A combo the plugin cannot parse
+            // falls back to the default rather than leaving the app dead.
+            let saved = app
+                .state::<AppState>()
+                .config
+                .lock()
+                .unwrap()
+                .hotkey
+                .clone();
+            let combo = canonical_hotkey(&saved).unwrap_or_else(|e| {
+                log::warn!("saved hotkey {saved:?} is not usable ({e}) — using default");
+                normalize_hotkey(DEFAULT_HOTKEY)
+            });
+            match register_hotkey(&handle, &combo) {
+                Ok(()) => log::info!("hotkey registered: {combo}"),
+                Err(e) => {
+                    log::error!("hotkey registration failed: {e}");
+                    set_status(&handle, "✗ hotkey");
+                }
+            }
+
+            // ── Launch at login ─────────────────────────────────────────
+            // Re-assert the saved choice: the LaunchAgent entry records the app
+            // bundle path, so a rebuild or a moved app leaves it pointing at the
+            // old binary.
+            if app.state::<AppState>().config.lock().unwrap().autorun {
+                if let Err(e) = app.autolaunch().enable() {
+                    log::warn!("launch at login: {e}");
+                }
             }
 
             // ── Permission guidance ─────────────────────────────────────
@@ -94,6 +200,37 @@ pub fn run() {
                 }
                 // Watch for the switch being flipped — sparse checks only.
                 watch_accessibility(handle.clone());
+            }
+
+            // ── Live correction (opt-in, macOS only) ───────────────────
+            // Start it when the saved flag says so; `start` re-checks the
+            // Accessibility grant and the model file and reverts the flag
+            // (with a notification) when either is missing.
+            #[cfg(target_os = "macos")]
+            if app
+                .state::<AppState>()
+                .config
+                .lock()
+                .unwrap()
+                .live_correction
+            {
+                live::start(&handle);
+            }
+
+            // Kill switch for live correction: Ctrl+Cmd+L toggles it instantly.
+            // Best-effort — a clash with a custom hotkey must not break setup.
+            #[cfg(target_os = "macos")]
+            {
+                let live_handle = handle.clone();
+                if let Err(e) = handle.global_shortcut().on_shortcut("ctrl+cmd+l", {
+                    move |_app, _sc, event| {
+                        if event.state() == ShortcutState::Pressed {
+                            live::toggle(&live_handle);
+                        }
+                    }
+                }) {
+                    log::warn!("live-correction kill hotkey not registered: {e}");
+                }
             }
 
             // Create (hidden) settings and preview windows eagerly so first open is instant.
@@ -124,6 +261,9 @@ pub fn run() {
             undo_clipboard,
             get_hotkey,
             set_hotkey,
+            hotkey_status,
+            get_autorun,
+            set_autorun,
             reveal_config,
             accept_preview,
             dismiss_preview,
@@ -138,7 +278,9 @@ pub fn run() {
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let menu = build_tray_menu(app)?;
     let _ = TrayIconBuilder::with_id("main")
-        .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/tray.png"
+        ))?)
         .icon_as_template(true)
         .tooltip("Correctr")
         .menu(&menu)
@@ -165,7 +307,9 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "correct",
         "Correct Selection / Clipboard",
         true,
-        Some("Ctrl+Cmd+C"),
+        // Display only — the binding itself lives in the plugin. Show what is
+        // actually configured instead of the default.
+        Some(cfg.hotkey.as_str()),
     )?;
 
     // Translate submenu
@@ -201,29 +345,64 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         )?)?;
     }
     if cfg.skills.is_empty() {
-        skills.append(&MenuItem::with_id(app, "no-skills", "No Skills Configured", false, None::<&str>)?)?;
+        skills.append(&MenuItem::with_id(
+            app,
+            "no-skills",
+            "No Skills Configured",
+            false,
+            None::<&str>,
+        )?)?;
     }
 
     let undo = MenuItem::with_id(app, "undo", "Undo Last Replacement", true, Some("Cmd+Z"))?;
 
-    let menu = Menu::with_items(
+    // Live-correction toggle. The checkmark follows the saved flag; Ctrl+Cmd+L
+    // is the keyboard kill switch (registered best-effort in setup).
+    #[cfg(target_os = "macos")]
+    let live_item = MenuItem::with_id(
         app,
-        &[
-            &status,
-            &PredefinedMenuItem::separator(app)?,
-            &correct,
-            &translate,
-            &skills,
-            &undo,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "settings", "Settings…", true, Some("Cmd+,"))?,
-            &MenuItem::with_id(app, "ax-settings", "Accessibility Permissions…", true, None::<&str>)?,
-            &MenuItem::with_id(app, "ax-reset", "Reset Accessibility Grant…", true, None::<&str>)?,
-            &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "quit", "Quit Correctr", true, Some("Cmd+Q"))?,
-        ],
+        "live",
+        if cfg.live_correction {
+            "✓ Live Correction"
+        } else {
+            "Live Correction"
+        },
+        true,
+        Some("Ctrl+Cmd+L"),
     )?;
-    Ok(menu)
+
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
+    let settings_item = MenuItem::with_id(app, "settings", "Settings…", true, Some("Cmd+,"))?;
+    let ax_settings_item = MenuItem::with_id(
+        app,
+        "ax-settings",
+        "Accessibility Permissions…",
+        true,
+        None::<&str>,
+    )?;
+    let ax_reset_item = MenuItem::with_id(
+        app,
+        "ax-reset",
+        "Reset Accessibility Grant…",
+        true,
+        None::<&str>,
+    )?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Correctr", true, Some("Cmd+Q"))?;
+
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
+        vec![&status, &sep1, &correct, &translate, &skills, &undo];
+    #[cfg(target_os = "macos")]
+    items.push(&live_item);
+    items.push(&sep2);
+    items.push(&settings_item);
+    items.push(&ax_settings_item);
+    items.push(&ax_reset_item);
+    items.push(&sep3);
+    items.push(&quit_item);
+
+    Menu::with_items(app, &items)
 }
 
 fn short_model(model: &str) -> String {
@@ -246,6 +425,8 @@ fn handle_menu_event(app: &tauri::AppHandle, id: &str) {
     match id {
         "correct" => correct_clipboard(app.clone()),
         "undo" => undo_clipboard(app.clone()),
+        #[cfg(target_os = "macos")]
+        "live" => live::toggle(app),
         "settings" => show_settings(app),
         "provider" => show_settings(app),
         "quit" => app.exit(0),
@@ -568,7 +749,12 @@ mod pasteboard {
     }
 
     #[inline]
-    unsafe fn send2(recv: *mut c_void, sel: *mut c_void, a: *const c_void, b: *const c_void) -> isize {
+    unsafe fn send2(
+        recv: *mut c_void,
+        sel: *mut c_void,
+        a: *const c_void,
+        b: *const c_void,
+    ) -> isize {
         let f: unsafe extern "C" fn(
             *mut c_void,
             *mut c_void,
@@ -586,8 +772,13 @@ mod pasteboard {
         b: usize,
         c: usize,
     ) -> isize {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize, usize) -> isize =
-            transmute(objc_msgSend as *const ());
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            usize,
+            usize,
+        ) -> isize = transmute(objc_msgSend as *const ());
         f(recv, sel, a, b, c)
     }
 
@@ -635,8 +826,11 @@ mod pasteboard {
             if pb.is_null() {
                 return None;
             }
-            let s = send1(pb, sel("stringForType:"), plain_text_type() as *const c_void)
-                as *mut c_void;
+            let s = send1(
+                pb,
+                sel("stringForType:"),
+                plain_text_type() as *const c_void,
+            ) as *mut c_void;
             if s.is_null() {
                 return None;
             }
@@ -890,7 +1084,11 @@ fn set_busy(app: &tauri::AppHandle, busy: bool) {
         if let Ok(img) = tauri::image::Image::from_bytes(bytes) {
             let _ = tray.set_icon(Some(img));
         }
-        let _ = tray.set_tooltip(Some(if busy { "Correctr — working…" } else { "Correctr" }));
+        let _ = tray.set_tooltip(Some(if busy {
+            "Correctr — working…"
+        } else {
+            "Correctr"
+        }));
     }
 }
 
@@ -905,22 +1103,183 @@ struct PreviewStartPayload {
     streaming: bool,
 }
 
-fn spawn_llm(app: tauri::AppHandle, prompt: String, original_text: Option<String>, auto_paste: bool) {
-    tauri::async_runtime::spawn(async move {
-        set_busy(&app, true);
-        set_status(&app, "⏳");
+/// Start a request, superseding any request that is still running.
+///
+/// Two live requests would race for the clipboard and interleave their chunks
+/// in the same HUD, so the older one is aborted and its generation retired:
+/// anything it still produces is discarded instead of being applied.
+fn begin_request(app: &tauri::AppHandle) -> (u64, Arc<AtomicBool>) {
+    begin_request_in(&app.state::<AppState>())
+}
+
+/// Start a request on the given state, cancelling the one that was running.
+fn begin_request_in(state: &AppState) -> (u64, Arc<AtomicBool>) {
+    let generation = state.requests.begin();
+
+    // Cancel the request that was running: two live requests would race for
+    // the clipboard and interleave their chunks in the same HUD.
+    let previous = state.inflight.lock().unwrap().take();
+    if let Some(previous) = previous {
+        log::info!("aborting the previous request");
+        previous.cancelled.store(true, Ordering::SeqCst);
+        if let Some(handle) = previous.handle {
+            handle.abort();
+        }
+    }
+
+    // Register the new request *before* its task exists, so a cancellation
+    // that arrives in that window still reaches it.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    *state.inflight.lock().unwrap() = Some(Inflight {
+        generation,
+        cancelled: cancelled.clone(),
+        handle: None,
+    });
+    (generation, cancelled)
+}
+
+/// Is this request still the one the user is waiting for?
+fn is_current(app: &tauri::AppHandle, generation: u64) -> bool {
+    app.state::<AppState>().requests.is_current(generation)
+}
+
+/// Forget the request that is running, if it is still the given one.
+fn clear_inflight(app: &tauri::AppHandle, generation: u64) {
+    clear_inflight_in(&app.state::<AppState>(), generation)
+}
+
+/// Forget the request that is running, if it is still the given one.
+fn clear_inflight_in(state: &AppState, generation: u64) {
+    let mut slot = state.inflight.lock().unwrap();
+    if matches!(&*slot, Some(i) if i.generation == generation) {
+        *slot = None;
+    }
+}
+
+/// Stop the request that is running, if any. Used when the preview is
+/// dismissed or accepted: a request nobody is waiting for any more must not
+/// keep streaming (and keep billing).
+fn abort_inflight(app: &tauri::AppHandle) {
+    if abort_inflight_in(&app.state::<AppState>()) {
+        // The aborted task never reaches its own cleanup.
+        set_busy(app, false);
+    }
+}
+
+/// Cancel the request that is running. Returns whether there was one.
+fn abort_inflight_in(state: &AppState) -> bool {
+    let inflight = state.inflight.lock().unwrap().take();
+    match inflight {
+        Some(inflight) => {
+            log::info!("cancelling the current request");
+            inflight.cancelled.store(true, Ordering::SeqCst);
+            // Retire the generation, so a result that was already on its way
+            // cannot be applied after the request was cancelled.
+            state.requests.retire_if_current(inflight.generation);
+            if let Some(handle) = inflight.handle {
+                handle.abort();
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whether the pasteboard should be put back the way it was.
+///
+/// Only when Correctr overwrote it (the hotkey path copies the selection to
+/// read it) and the pasteboard still holds exactly that copy — if the user
+/// copied something else in the meantime, their newer content wins.
+fn should_restore_clipboard(previous: Option<&str>, copied: Option<&str>, current: &str) -> bool {
+    match (previous, copied) {
+        (Some(_), Some(copied)) => current == copied,
+        _ => false,
+    }
+}
+
+/// Put the clipboard back the way the user had it.
+fn restore_clipboard(app: &tauri::AppHandle) {
+    let guard = app.state::<AppState>().clipboard.lock().unwrap().clone();
+    let current = read_clipboard(app);
+    if !should_restore_clipboard(
+        guard.previous.as_deref(),
+        guard.copied.as_deref(),
+        current.as_str(),
+    ) {
+        return;
+    }
+    if let Some(previous) = guard.previous.as_deref() {
+        if let Err(e) = write_clipboard(app, previous) {
+            log::error!("could not restore the clipboard: {e}");
+        }
+    }
+}
+
+/// Record the clipboard states an undo has to be able to restore.
+///
+/// The result replaces whatever is on the pasteboard, so that is the state the
+/// first undo brings back. The content from *before* the request is pushed
+/// below it: the hotkey path copies the selection over the user's own
+/// clipboard, and without this that content would be gone for good — the
+/// second undo restores it.
+fn push_undo_entries(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let (previous, replaced) = {
+        let guard = state.clipboard.lock().unwrap();
+        (guard.previous.clone(), guard.replaced.clone())
+    };
+    if let Some(previous) = previous {
+        push_undo(&state.undo_stack, &previous);
+    }
+    if let Some(replaced) = replaced {
+        push_undo(&state.undo_stack, &replaced);
+    }
+}
+
+/// Run a request.
+///
+/// `previous` is the clipboard content as it was *before* Correctr touched it:
+/// the hotkey path copies the selection over the user's own clipboard, and
+/// that content is what an undo (or a dismissal) has to bring back.
+/// `copied` is the text Correctr itself put on the pasteboard, if any.
+fn spawn_llm(
+    app: tauri::AppHandle,
+    prompt: String,
+    original_text: Option<String>,
+    auto_paste: bool,
+    previous: Option<String>,
+    replaced: Option<String>,
+    copied: Option<String>,
+) {
+    let (generation, cancelled) = begin_request(&app);
+    {
+        let state = app.state::<AppState>();
+        let mut guard = state.clipboard.lock().unwrap();
+        guard.previous = previous.filter(|t| !t.is_empty());
+        guard.replaced = replaced.filter(|t| !t.is_empty());
+        guard.copied = copied.filter(|t| !t.is_empty());
+    }
+
+    let app_task = app.clone();
+    let task_cancelled = cancelled.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        if task_cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        set_busy(&app_task, true);
+        set_status(&app_task, "⏳");
         // Capture the app we must paste back into before the preview HUD (which
         // takes focus) is shown.
-        remember_target(&app);
+        remember_target(&app_task);
         let (resolved, preview_mode) = {
-            let state = app.state::<AppState>();
+            let state = app_task.state::<AppState>();
             let cfg = state.config.lock().unwrap().clone();
             (engine::resolve(&cfg), cfg.preview_before_replace)
         };
 
         if preview_mode {
-            show_preview_window(&app);
-            let _ = app.emit(
+            show_preview_window(&app_task);
+            let _ = app_task.emit(
                 "preview-start",
                 PreviewStartPayload {
                     original: original_text.clone().unwrap_or_default(),
@@ -930,61 +1289,94 @@ fn spawn_llm(app: tauri::AppHandle, prompt: String, original_text: Option<String
             );
         }
 
-        let app_clone = app.clone();
+        let app_clone = app_task.clone();
+        let chunk_cancelled = task_cancelled.clone();
         let result = providers::generate_stream(&resolved, &prompt, move |chunk| {
+            // A newer request has taken over, or this one was cancelled: its
+            // chunks belong to a different answer and must not be mixed in.
+            if !is_current(&app_clone, generation) || chunk_cancelled.load(Ordering::SeqCst) {
+                return;
+            }
             if preview_mode {
                 let _ = app_clone.emit("preview-chunk", chunk);
             }
         })
         .await;
 
-        set_busy(&app, false);
+        clear_inflight(&app_task, generation);
+        if !is_current(&app_task, generation) || task_cancelled.load(Ordering::SeqCst) {
+            log::info!("discarding a stale result");
+            return;
+        }
+        set_busy(&app_task, false);
         match result {
             Ok(text) if !text.trim().is_empty() => {
                 if preview_mode {
-                    let _ = app.emit("preview-done", &text);
-                    set_status(&app, "✨");
+                    let _ = app_task.emit("preview-done", &text);
+                    set_status(&app_task, "✨");
                 } else {
-                    let state = app.state::<AppState>();
-                    push_undo(&state.undo_stack, &read_clipboard(&app));
-                    match write_clipboard(&app, &text) {
+                    // Undo restores the clipboard states from before the
+                    // result replaced them — not just the selection we copied
+                    // over the user's own content.
+                    push_undo_entries(&app_task);
+                    match write_clipboard(&app_task, &text) {
                         Ok(()) => {
-                            let _ = app.emit("llm-done", &text);
-                            set_status(&app, "✓");
-                            notify(&app, "Correctr", "Result is on your clipboard ✓");
+                            let _ = app_task.emit("llm-done", &text);
+                            set_status(&app_task, "✓");
+                            notify(&app_task, "Correctr", "Result is on your clipboard ✓");
                             if auto_paste {
-                                paste(&app);
+                                paste(&app_task);
                             }
                         }
                         Err(e) => {
                             log::error!("clipboard write failed: {e}");
                             let short: String = e.chars().take(48).collect();
-                            set_status(&app, &format!("✗ {short}"));
-                            notify(&app, "Correctr — clipboard error", &e);
-                            let _ = app.emit("llm-error", e);
+                            set_status(&app_task, &format!("✗ {short}"));
+                            notify(&app_task, "Correctr — clipboard error", &e);
+                            let _ = app_task.emit("llm-error", e);
                         }
                     }
                 }
             }
             Ok(_) => {
+                // The request produced nothing, so the selection we copied
+                // over the user's clipboard is still there: give theirs back.
+                restore_clipboard(&app_task);
                 if preview_mode {
-                    let _ = app.emit("preview-error", "Model returned empty output");
+                    let _ = app_task.emit("preview-error", "Model returned empty output");
                 }
-                set_status(&app, "✗ empty");
-                notify(&app, "Correctr", "Model returned empty output");
+                set_status(&app_task, "✗ empty");
+                notify(&app_task, "Correctr", "Model returned empty output");
             }
             Err(e) => {
                 log::error!("LLM error: {e}");
+                restore_clipboard(&app_task);
                 if preview_mode {
-                    let _ = app.emit("preview-error", &e);
+                    let _ = app_task.emit("preview-error", &e);
                 }
                 let short: String = e.chars().take(48).collect();
-                set_status(&app, &format!("✗ {short}"));
-                notify(&app, "Correctr — error", &e);
-                let _ = app.emit("llm-error", e);
+                set_status(&app_task, &format!("✗ {short}"));
+                notify(&app_task, "Correctr — error", &e);
+                let _ = app_task.emit("llm-error", e);
             }
         }
     });
+
+    // Park the handle so a newer request — or a dismissal — can abort the
+    // request instead of letting it stream to the end.
+    let state = app.state::<AppState>();
+    let mut slot = state.inflight.lock().unwrap();
+    match slot.as_mut() {
+        Some(inflight) if inflight.generation == generation => {
+            inflight.handle = Some(handle);
+        }
+        _ => {
+            // A newer request took over while this one was starting: cancel
+            // it instead of letting it stream for nothing.
+            cancelled.store(true, Ordering::SeqCst);
+            handle.abort();
+        }
+    }
 }
 
 /// Bundle id of the app that currently owns the keyboard focus.
@@ -1117,7 +1509,17 @@ fn correct_clipboard(app: tauri::AppHandle) {
     }
     let prompt = engine::correct_prompt(&text);
     let auto_paste = app.state::<AppState>().config.lock().unwrap().auto_paste;
-    spawn_llm(app, prompt, Some(text), auto_paste);
+    // The clipboard holds the text being corrected: that is what an undo
+    // restores, and nothing was copied over it.
+    spawn_llm(
+        app,
+        prompt,
+        Some(text.clone()),
+        auto_paste,
+        Some(text.clone()),
+        Some(text),
+        None,
+    );
 }
 
 #[tauri::command]
@@ -1125,12 +1527,24 @@ fn translate_clipboard(app: tauri::AppHandle, lang: String) {
     let text = read_clipboard(&app);
     if text.trim().is_empty() {
         set_status(&app, "✗ copy first");
-        notify(&app, "Correctr", "Clipboard is empty — copy some text first");
+        notify(
+            &app,
+            "Correctr",
+            "Clipboard is empty — copy some text first",
+        );
         return;
     }
     let prompt = engine::translate_prompt(&text, &lang);
     let auto_paste = app.state::<AppState>().config.lock().unwrap().auto_paste;
-    spawn_llm(app, prompt, Some(text), auto_paste);
+    spawn_llm(
+        app,
+        prompt,
+        Some(text.clone()),
+        auto_paste,
+        Some(text.clone()),
+        Some(text),
+        None,
+    );
 }
 
 fn run_skill(app: tauri::AppHandle, skill_id: String) {
@@ -1147,7 +1561,15 @@ fn run_skill(app: tauri::AppHandle, skill_id: String) {
     if prompt.trim().is_empty() {
         return;
     }
-    spawn_llm(app, prompt, Some(clip), auto_paste);
+    spawn_llm(
+        app,
+        prompt,
+        Some(clip.clone()),
+        auto_paste,
+        Some(clip.clone()),
+        Some(clip),
+        None,
+    );
 }
 
 #[tauri::command]
@@ -1197,6 +1619,11 @@ fn hotkey_correct(app: tauri::AppHandle) {
         let before_count = pasteboard::change_count();
 
         // 2. Ask the focused app for its selection with a real ⌘C.
+        //
+        //    That copy overwrites whatever the user had on the pasteboard, so
+        //    snapshot it first: it is what an undo — or a dismissed preview —
+        //    has to bring back.
+        let clipboard_before = read_clipboard(&app);
         #[cfg(target_os = "macos")]
         keys::send_command_key(keys::VK_ANSI_C);
         #[cfg(not(target_os = "macos"))]
@@ -1227,14 +1654,33 @@ fn hotkey_correct(app: tauri::AppHandle) {
         }
 
         if selected.trim().is_empty() {
+            // The ⌘C may have replaced the user's clipboard with an empty
+            // selection: give them back what they had. An empty original is
+            // not restored — there is nothing to put back, and writing an
+            // empty string would only wipe the pasteboard.
+            if !clipboard_before.is_empty() && read_clipboard(&app) != clipboard_before {
+                let _ = write_clipboard(&app, &clipboard_before);
+            }
             set_status(&app, "✗ nothing selected");
-            notify(&app, "Correctr", "Nothing selected (hotkey) — select text first");
+            notify(
+                &app,
+                "Correctr",
+                "Nothing selected (hotkey) — select text first",
+            );
             return;
         }
 
         log::info!("hotkey: captured {} chars", selected.chars().count());
         let auto_paste = app.state::<AppState>().config.lock().unwrap().auto_paste;
-        spawn_llm(app, engine::correct_prompt(&selected), Some(selected), auto_paste);
+        spawn_llm(
+            app,
+            engine::correct_prompt(&selected),
+            Some(selected.clone()),
+            auto_paste,
+            Some(clipboard_before),
+            Some(selected.clone()),
+            Some(selected),
+        );
     });
 }
 
@@ -1263,7 +1709,12 @@ fn get_skills(state: State<'_, AppState>) -> Vec<config::Skill> {
 }
 
 #[tauri::command]
-fn add_skill(app: tauri::AppHandle, name: String, description: String, prompt: String) -> Result<Vec<config::Skill>, String> {
+fn add_skill(
+    app: tauri::AppHandle,
+    name: String,
+    description: String,
+    prompt: String,
+) -> Result<Vec<config::Skill>, String> {
     let skills = {
         let state = app.state::<AppState>();
         let mut cfg = state.config.lock().unwrap();
@@ -1382,7 +1833,11 @@ async fn test_connection(state: State<'_, AppState>) -> Result<String, String> {
         engine::resolve(&cfg)
     };
     match providers::list_models(&resolved).await {
-        Ok(models) => Ok(format!("{} connected — {} models", resolved.name, models.len())),
+        Ok(models) => Ok(format!(
+            "{} connected — {} models",
+            resolved.name,
+            models.len()
+        )),
         Err(e) => Err(e),
     }
 }
@@ -1414,19 +1869,35 @@ fn get_hotkey(state: State<'_, AppState>) -> String {
     state.config.lock().unwrap().hotkey.clone()
 }
 
+const DEFAULT_HOTKEY: &str = "Ctrl+Cmd+C";
+
 /// Canonical form for the global-shortcut plugin: `ctrl+cmd+c` — modifiers
 /// first, the key last. Returns empty when no key is present.
 fn normalize_hotkey(hotkey: &str) -> String {
+    // The Settings field accepts `Ctrl+Cmd+C` and `⌃⌘C` alike, so each glyph has
+    // to become its own token — replacing the glyphs with separators would drop
+    // them and leave only the key.
+    let mut expanded = String::new();
+    for c in hotkey.chars() {
+        match c {
+            '⌃' => expanded.push_str(" ctrl "),
+            '⌘' => expanded.push_str(" cmd "),
+            '⌥' => expanded.push_str(" alt "),
+            '⇧' => expanded.push_str(" shift "),
+            c => expanded.push(c),
+        }
+    }
+
     let mut mods = Vec::new();
     let mut key = String::new();
-    for raw in hotkey.split('+') {
+    for raw in expanded.split(['+', ' ']) {
         let p = raw.trim().to_lowercase();
         if p.is_empty() {
             continue;
         }
         match p.as_str() {
             "ctrl" | "control" => mods.push("ctrl"),
-            "cmd" | "command" | "meta" => mods.push("cmd"),
+            "cmd" | "command" | "meta" | "super" | "cmdorctrl" | "cmdorcontrol" => mods.push("cmd"),
             "alt" | "option" => mods.push("alt"),
             "shift" => mods.push("shift"),
             _ => key = p,
@@ -1439,40 +1910,131 @@ fn normalize_hotkey(hotkey: &str) -> String {
     mods.join("+")
 }
 
-#[tauri::command]
-fn set_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let old = {
-        let mut cfg = state.config.lock().unwrap();
-        let old = cfg.hotkey.clone();
-        cfg.hotkey = hotkey.clone();
-        config::save(&cfg).map_err(|e| e.to_string())?;
-        old
-    };
-    let shortcut = normalize_hotkey(&hotkey);
-    if shortcut.is_empty() {
+/// Canonical combo checked against the plugin's own parser, so a typo is
+/// reported *before* it is saved: the parser wants modifiers first and exactly
+/// one key last, and rejects key names it does not know.
+fn canonical_hotkey(hotkey: &str) -> Result<String, String> {
+    let combo = normalize_hotkey(hotkey);
+    if combo.is_empty() {
         return Err("Hotkey must include a key (e.g. Ctrl+Cmd+C)".into());
     }
+    combo
+        .parse::<Shortcut>()
+        .map(|_| combo)
+        .map_err(|e| e.to_string())
+}
+
+/// Registers `combo` and wires the handler. Both the startup path and Settings
+/// go through here, so the tray status always reflects what is really bound.
+fn register_hotkey(app: &tauri::AppHandle, combo: &str) -> Result<(), String> {
+    let handle = app.clone();
+    app.global_shortcut()
+        .on_shortcut(combo, move |_app, _sc, event| {
+            if event.state() == ShortcutState::Pressed {
+                hotkey_correct(handle.clone());
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize, Clone)]
+struct HotkeyStatus {
+    hotkey: String,
+    registered: bool,
+    /// The combo itself is bound with Carbon `RegisterEventHotKey`, which needs
+    /// no permission; the synthetic ⌘C it sends afterwards does.
+    accessibility: bool,
+}
+
+#[tauri::command]
+fn hotkey_status(app: tauri::AppHandle) -> HotkeyStatus {
+    let combo = canonical_hotkey(&app.state::<AppState>().config.lock().unwrap().hotkey)
+        .unwrap_or_default();
+    HotkeyStatus {
+        registered: !combo.is_empty() && app.global_shortcut().is_registered(combo.as_str()),
+        accessibility: accessibility_granted(),
+        hotkey: combo,
+    }
+}
+
+#[tauri::command]
+fn set_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<String, String> {
+    let combo = canonical_hotkey(&hotkey)?;
     let gs = app.global_shortcut();
+    let old = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .unwrap()
+        .hotkey
+        .clone();
     let old_norm = normalize_hotkey(&old);
-    if !old_norm.is_empty() && old_norm != shortcut {
-        // Drop the old combo so two hotkeys don't both fire.
+
+    // Drop the old combo first. Re-registering the same one would bind a second
+    // Carbon ref under the same id while the plugin map keeps only the last, so
+    // the old handler could keep firing alongside the new one.
+    if !old_norm.is_empty() && old_norm != combo && gs.is_registered(old_norm.as_str()) {
         let _ = gs.unregister(old_norm.as_str());
     }
-    let app_h = app.clone();
-    gs.on_shortcut(shortcut.as_str(), move |_a, _s, ev| {
-        if ev.state() == ShortcutState::Pressed {
-            hotkey_correct(app_h.clone());
+    if let Err(e) = register_hotkey(&app, &combo) {
+        // Leave the user with a working hotkey rather than none at all.
+        if !old_norm.is_empty() && old_norm != combo {
+            let _ = register_hotkey(&app, &old_norm);
         }
-    })
-    .map_err(|e| e.to_string())
+        return Err(e);
+    }
+
+    {
+        let state = app.state::<AppState>();
+        let mut cfg = state.config.lock().unwrap();
+        cfg.hotkey = combo.clone();
+        config::save(&cfg).map_err(|e| e.to_string())?;
+    }
+    refresh_tray(&app);
+    Ok(combo)
+}
+
+#[tauri::command]
+fn get_autorun(app: tauri::AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autorun(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    let autostart = app.autolaunch();
+    if enabled {
+        autostart.enable().map_err(|e| e.to_string())?;
+    } else {
+        autostart.disable().map_err(|e| e.to_string())?;
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut cfg = state.config.lock().unwrap();
+        cfg.autorun = enabled;
+        config::save(&cfg).map_err(|e| e.to_string())?;
+    }
+    log::info!(
+        "launch at login {}",
+        if enabled { "enabled" } else { "disabled" }
+    );
+    autostart.is_enabled().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn accept_preview(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    // The user may accept while the model is still streaming: stop the
+    // request so it does not keep running (and keep billing) for a result
+    // nobody is waiting for any more.
+    abort_inflight(&app);
     hide_preview_window(&app);
-    let state = app.state::<AppState>();
-    push_undo(&state.undo_stack, &read_clipboard(&app));
+    if text.trim().is_empty() {
+        // Nothing to replace the text with: leave the clipboard alone rather
+        // than wiping what the user had.
+        set_status(&app, "✗ empty");
+        return Ok(());
+    }
+    // Undo restores the clipboard states from before the result replaced them.
+    push_undo_entries(&app);
     write_clipboard(&app, &text)?;
     let _ = app.emit("llm-done", &text);
     set_status(&app, "✓");
@@ -1486,7 +2048,12 @@ fn accept_preview(app: tauri::AppHandle, text: String) -> Result<(), String> {
 
 #[tauri::command]
 fn dismiss_preview(app: tauri::AppHandle) {
+    // A dismissed preview means the result is not wanted: stop the request
+    // instead of letting it stream to the end, and give back the clipboard
+    // content that the synthetic ⌘C replaced.
+    abort_inflight(&app);
     hide_preview_window(&app);
+    restore_clipboard(&app);
     set_status(&app, "");
 }
 
@@ -1494,7 +2061,6 @@ fn dismiss_preview(app: tauri::AppHandle) {
 fn get_undo_available(state: State<'_, AppState>) -> bool {
     !state.undo_stack.lock().unwrap().is_empty()
 }
-
 
 // ── Verification of the raw NSPasteboard path ─────────────────────────
 // Exercises exactly what read_clipboard/write_clipboard use, including that a
@@ -1540,7 +2106,7 @@ mod pasteboard_tests {
 
 #[cfg(test)]
 mod hotkey_tests {
-    use super::normalize_hotkey;
+    use super::{canonical_hotkey, normalize_hotkey};
 
     #[test]
     fn canonicalizes_modifiers_then_key() {
@@ -1550,9 +2116,144 @@ mod hotkey_tests {
     }
 
     #[test]
+    fn accepts_the_symbol_form_the_settings_field_shows() {
+        assert_eq!(normalize_hotkey("⌃⌘C"), "ctrl+cmd+c");
+        assert_eq!(normalize_hotkey("⌘⇧Z"), "cmd+shift+z");
+        assert_eq!(normalize_hotkey("CmdOrCtrl+Space"), "cmd+space");
+    }
+
+    #[test]
     fn key_must_be_present() {
         assert_eq!(normalize_hotkey("Ctrl+Shift"), "");
         assert_eq!(normalize_hotkey(""), "");
+    }
+
+    #[test]
+    fn canonical_form_is_what_the_plugin_parses() {
+        assert_eq!(canonical_hotkey("⌃⌘C").unwrap(), "ctrl+cmd+c");
+        assert_eq!(canonical_hotkey("Ctrl+Cmd+C").unwrap(), "ctrl+cmd+c");
+    }
+
+    #[test]
+    fn combos_the_plugin_would_reject_are_reported_before_saving() {
+        assert!(canonical_hotkey("Ctrl+Shift").is_err());
+        assert!(canonical_hotkey("").is_err());
+        assert!(canonical_hotkey("Ctrl+Cmd+NotAKey").is_err());
+        // Wrong order is not an error here: normalization reorders it into the
+        // form the parser wants, so the user's typo still works.
+        assert_eq!(canonical_hotkey("C+Ctrl+Cmd").unwrap(), "ctrl+cmd+c");
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::should_restore_clipboard;
+
+    #[test]
+    fn restores_only_when_the_pasteboard_still_holds_our_copy() {
+        // The user copied "mine", we copied "theirs" over it, and the
+        // request did not replace anything: put "mine" back.
+        assert!(should_restore_clipboard(
+            Some("mine"),
+            Some("theirs"),
+            "theirs"
+        ));
+    }
+
+    #[test]
+    fn does_not_restore_when_the_user_copied_something_else_meanwhile() {
+        assert!(!should_restore_clipboard(
+            Some("mine"),
+            Some("theirs"),
+            "something else"
+        ));
+    }
+
+    #[test]
+    fn does_not_restore_when_nothing_was_copied_over_it() {
+        // The clipboard path never copies: there is nothing to undo.
+        assert!(!should_restore_clipboard(Some("mine"), None, "mine"));
+    }
+
+    #[test]
+    fn does_not_restore_when_there_was_nothing_to_restore() {
+        assert!(!should_restore_clipboard(None, Some("theirs"), "theirs"));
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::{abort_inflight_in, begin_request_in, clear_inflight_in, AppState, RequestTracker};
+    use std::sync::Mutex;
+
+    fn state() -> AppState {
+        AppState {
+            config: Mutex::new(super::config::Config::default()),
+            undo_stack: Mutex::new(Vec::new()),
+            target_app: Mutex::new(None),
+            requests: RequestTracker::default(),
+            inflight: Mutex::new(None),
+            clipboard: Mutex::new(super::ClipboardGuard::default()),
+            #[cfg(target_os = "macos")]
+            live: Mutex::new(super::live::LiveControl::new()),
+        }
+    }
+
+    #[test]
+    fn a_new_request_retires_the_previous_one() {
+        let tracker = RequestTracker::default();
+        let first = tracker.begin();
+        assert!(tracker.is_current(first));
+        let second = tracker.begin();
+        assert!(!tracker.is_current(first));
+        assert!(tracker.is_current(second));
+    }
+
+    #[test]
+    fn retiring_drops_the_current_request() {
+        let tracker = RequestTracker::default();
+        let generation = tracker.begin();
+        tracker.retire();
+        assert!(!tracker.is_current(generation));
+    }
+
+    #[test]
+    fn a_new_request_cancels_the_running_one() {
+        let state = state();
+        let (first, first_cancelled) = begin_request_in(&state);
+        let (second, second_cancelled) = begin_request_in(&state);
+
+        assert!(first_cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!second_cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.requests.is_current(first));
+        assert!(state.requests.is_current(second));
+    }
+
+    #[test]
+    fn aborting_cancels_the_running_request() {
+        let state = state();
+        let (generation, cancelled) = begin_request_in(&state);
+        assert!(abort_inflight_in(&state));
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        // The result of a cancelled request must not be applied.
+        assert!(!state.requests.is_current(generation));
+        // Nothing is running any more.
+        assert!(!abort_inflight_in(&state));
+    }
+
+    #[test]
+    fn a_finished_request_does_not_clear_the_slot_of_its_successor() {
+        let state = state();
+        let (first, _) = begin_request_in(&state);
+        let (second, _) = begin_request_in(&state);
+        // The first request finishes late and tries to clean up.
+        clear_inflight_in(&state, first);
+        assert!(
+            state.inflight.lock().unwrap().is_some(),
+            "the running request must still be registered"
+        );
+        clear_inflight_in(&state, second);
+        assert!(state.inflight.lock().unwrap().is_none());
     }
 }
 
@@ -1578,7 +2279,7 @@ mod undo_tests {
         }
         let s = stack.lock().unwrap();
         assert_eq!(s.len(), UNDO_LIMIT);
-        assert_eq!(s[0], format!("v5")); // the five oldest were dropped
+        assert_eq!(s[0], "v5"); // the five oldest were dropped
         assert_eq!(s[s.len() - 1], format!("v{}", UNDO_LIMIT + 4));
     }
 }

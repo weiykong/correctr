@@ -61,11 +61,7 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFStringCreateWithCString(
-        alloc: *const c_void,
-        s: *const c_char,
-        enc: u32,
-    ) -> CFTypeRef;
+    fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFTypeRef;
     fn CFRelease(cf: *mut c_void);
 }
 

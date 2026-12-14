@@ -30,6 +30,21 @@ enigo = "0.2"
 log = "0.4"
 tauri-plugin-log = "2"
 
+# Live correction (local model, in-process — no Ollama, no server).
+# CPU-only: the vendored llama-cpp-sys-2 below forces GGML_METAL=OFF on Apple
+# because ggml-metal does not compile against this machine's partially broken
+# Command Line Tools. Latency is proven fine on M1 CPU (~265 ms mean per
+# word-boundary correction — see correctr-live-spike, 2026-12-14).
+llama-cpp-2 = { version = "0.1.161", default-features = false }
+
 [profile.release]
 strip = true
 lto = true
+
+# Vendored llama-cpp-sys-2 0.1.161, ONE change vs the published crate: build.rs
+# forces GGML_METAL=OFF on all Apple targets (marked "SPIKE PATCH"). ggml-metal
+# does not compile against this machine's partially broken Command Line Tools
+# (missing libc++ headers). Remove the vendor dir + this section once CLT is
+# fixed, then re-enable the "metal" feature of llama-cpp-2.
+[patch.crates-io]
+llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2" }

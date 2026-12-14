@@ -25,11 +25,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      # The live-correction model (~378 MB) is git-ignored but listed as a
+      # bundle resource; tauri-build only needs the directory to exist.
+      - run: mkdir -p src-tauri/models
+      # --all-targets lints the test code too: without it a lint in a #[cfg(test)]
+      # module slips through and only shows up locally.
       - working-directory: src-tauri
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
+      - working-directory: src-tauri
+        run: cargo fmt --check
       - working-directory: src-tauri
         run: cargo test

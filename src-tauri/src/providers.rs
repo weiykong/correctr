@@ -953,8 +953,12 @@ Result"
         });
 
         // Let a few chunks through, then cancel the request the way a
-        // dismissed preview does.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // dismissed preview does. Poll rather than sleep a fixed time: client
+        // setup on a cold CI runner can take longer than the first chunk.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sent.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(
             sent.load(Ordering::SeqCst) > 0,
             "the stream never started, so the test would prove nothing"

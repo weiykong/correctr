@@ -539,6 +539,7 @@ extern "C" fn tap_callback(
 // ── Tap thread ──────────────────────────────────────────────────────────────
 
 fn spawn_tap_thread(
+    app: tauri::AppHandle,
     tap_ctx: Arc<TapCtx>,
     shutdown: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -560,6 +561,12 @@ fn spawn_tap_thread(
         };
         if tap.is_null() {
             log::error!("live: CGEventTapCreate failed — is Accessibility granted?");
+            abort_start(
+                &app,
+                &shutdown,
+                "Live correction",
+                "Could not create the keystroke tap. Try again after granting Accessibility.",
+            );
             unsafe {
                 drop(Arc::from_raw(refcon as *const TapCtx));
             }
@@ -570,6 +577,12 @@ fn spawn_tap_thread(
         let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null_mut(), tap, 0) };
         if source.is_null() {
             log::error!("live: no run-loop source for the event tap");
+            abort_start(
+                &app,
+                &shutdown,
+                "Live correction",
+                "Could not start the keystroke tap. Try again.",
+            );
             unsafe {
                 CFRelease(tap);
                 drop(Arc::from_raw(refcon as *const TapCtx));
@@ -906,7 +919,7 @@ fn post_key(src: *mut std::ffi::c_void, keycode: u16, text: Option<&[u16]>) {
     }
 }
 
-/// The worker could not start (model / backend failure). Without this, the
+/// The worker or the tap could not start. Without this, after a worker failure the
 /// tap thread kept watching every keystroke forever with no worker behind
 /// it, while the tray and config claimed live correction was on.
 fn abort_start(app: &tauri::AppHandle, shutdown: &Arc<AtomicBool>, title: &str, body: &str) {
@@ -957,7 +970,7 @@ pub fn start(app: &tauri::AppHandle) {
         return;
     }
     // Lock ordering: `ctrl` (the AppState.live lock) is held until this
-    // function returns, across the config read and both spawns. A worker that
+    // function returns, across the config read and both spawns. A thread that
     // fails at once therefore blocks in abort_start until `running` is set,
     // and then clears it. Never take the live lock while holding the config
     // lock, and never call abort_start from here — both would deadlock.
@@ -976,7 +989,7 @@ pub fn start(app: &tauri::AppHandle) {
         tap: std::sync::atomic::AtomicUsize::new(0),
     });
 
-    let tap_handle = spawn_tap_thread(tap_ctx.clone(), ctrl.shutdown.clone());
+    let tap_handle = spawn_tap_thread(app.clone(), tap_ctx.clone(), ctrl.shutdown.clone());
     let worker_handle = spawn_worker_thread(app.clone(), rx, ctrl.shutdown.clone(), tap_ctx);
 
     ctrl.tap_handle = Some(tap_handle);

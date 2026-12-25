@@ -4,9 +4,12 @@
 mod config;
 mod engine;
 mod providers;
+mod secrets;
 
 #[cfg(target_os = "macos")]
 mod ax;
+#[cfg(target_os = "macos")]
+mod keychain;
 
 /// Live correction — in-process model fixing typos while typing (macOS only:
 /// CGEventTap observation + bundled llama.cpp).
@@ -33,6 +36,8 @@ pub struct AppState {
     pub target_app: Mutex<Option<String>>,
     /// Tracks which request is the current one.
     pub requests: RequestTracker,
+    /// True while the hotkey handler is copying the selection.
+    pub capturing: AtomicBool,
     /// The request that is currently streaming, so a new request — or a
     /// dismissal — can abort it instead of leaving it running (and billing).
     pub inflight: Mutex<Option<Inflight>>,
@@ -112,6 +117,7 @@ pub struct ClipboardGuard {
 }
 
 pub fn run() {
+    let (initial_config, key_warning) = config::load();
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -123,16 +129,21 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            config: Mutex::new(config::load()),
+            config: Mutex::new(initial_config),
             undo_stack: Mutex::new(Vec::new()),
             target_app: Mutex::new(None),
             requests: RequestTracker::default(),
+            capturing: AtomicBool::new(false),
             inflight: Mutex::new(None),
             clipboard: Mutex::new(ClipboardGuard::default()),
             #[cfg(target_os = "macos")]
             live: Mutex::new(live::LiveControl::new()),
         })
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(warning) = &key_warning {
+                log::error!("{warning}");
+                notify(app.handle(), "Correctr — Keychain", warning);
+            }
             // Menu-bar only: no Dock icon — the tray is the app's whole presence.
             // The settings window still opens on demand from the tray menu.
             #[cfg(target_os = "macos")]
@@ -164,10 +175,20 @@ pub fn run() {
                 .unwrap()
                 .hotkey
                 .clone();
-            let combo = canonical_hotkey(&saved).unwrap_or_else(|e| {
-                log::warn!("saved hotkey {saved:?} is not usable ({e}) — using default");
-                normalize_hotkey(DEFAULT_HOTKEY)
-            });
+            let combo = match validate_hotkey(&saved) {
+                Ok(combo) => combo,
+                Err(e) => {
+                    // Older builds could save a bare key. Fall back to a valid
+                    // combo and persist it so Settings, the tray and the
+                    // registration all describe the same hotkey.
+                    log::warn!("saved hotkey {saved:?} is not usable ({e}) — using default");
+                    let state = app.state::<AppState>();
+                    let mut cfg = state.config.lock().unwrap();
+                    cfg.hotkey = normalize_hotkey(DEFAULT_HOTKEY);
+                    let _ = config::save(&cfg);
+                    normalize_hotkey(DEFAULT_HOTKEY)
+                }
+            };
             match register_hotkey(&handle, &combo) {
                 Ok(()) => log::info!("hotkey registered: {combo}"),
                 Err(e) => {
@@ -197,9 +218,20 @@ pub fn run() {
                 {
                     let trusted = prompt_accessibility();
                     log::info!("accessibility prompt raised (trusted now: {trusted})");
+                    if trusted {
+                        match reregister_saved_hotkey(&handle) {
+                            Ok(()) => set_status(&handle, ""),
+                            Err(err) => {
+                                log::error!("{err}");
+                                set_status(&handle, "✗ hotkey");
+                            }
+                        }
+                    }
                 }
                 // Watch for the switch being flipped — sparse checks only.
-                watch_accessibility(handle.clone());
+                if !accessibility_granted() {
+                    watch_accessibility(handle.clone());
+                }
             }
 
             // ── Live correction (opt-in, macOS only) ───────────────────
@@ -302,14 +334,21 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         None::<&str>,
     )?;
 
+    // Show the saved combo. Only pass it as an accelerator when it validates,
+    // so a bad string cannot fail the whole menu build.
+    let hotkey_accel = if validate_hotkey(&cfg.hotkey).is_ok() {
+        Some(cfg.hotkey.as_str())
+    } else {
+        None
+    };
     let correct = MenuItem::with_id(
         app,
         "correct",
         "Correct Selection / Clipboard",
         true,
-        // Display only — the binding itself lives in the plugin. Show what is
-        // actually configured instead of the default.
-        Some(cfg.hotkey.as_str()),
+        // Display only — the binding itself lives in the plugin. Validation
+        // prevents a bad saved combo from failing the whole menu build.
+        hotkey_accel,
     )?;
 
     // Translate submenu
@@ -1063,7 +1102,13 @@ fn watch_accessibility(app: tauri::AppHandle) {
     static WATCHING: AtomicBool = AtomicBool::new(false);
 
     if accessibility_granted() {
-        set_status(&app, "");
+        match reregister_saved_hotkey(&app) {
+            Ok(()) => set_status(&app, ""),
+            Err(err) => {
+                log::error!("{err}");
+                set_status(&app, "✗ hotkey");
+            }
+        }
         return;
     }
     if WATCHING.swap(true, Ordering::SeqCst) {
@@ -1073,8 +1118,17 @@ fn watch_accessibility(app: tauri::AppHandle) {
         for delay in [2u64, 4, 8, 16, 32, 60] {
             std::thread::sleep(std::time::Duration::from_secs(delay));
             if accessibility_granted() {
-                set_status(&app, "");
-                log::info!("accessibility permission granted — tray warning cleared");
+                match reregister_saved_hotkey(&app) {
+                    Ok(()) => {
+                        set_status(&app, "");
+                        log::info!("accessibility permission granted — hotkey registered");
+                    }
+                    Err(err) => {
+                        log::error!("{err}");
+                        set_status(&app, "✗ hotkey");
+                        notify(&app, "Correctr — hotkey", &err);
+                    }
+                }
                 break;
             }
         }
@@ -1109,6 +1163,17 @@ struct PreviewStartPayload {
     original: String,
     initial: String,
     streaming: bool,
+}
+
+struct CaptureGuard(tauri::AppHandle);
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        self.0
+            .state::<AppState>()
+            .capturing
+            .store(false, Ordering::SeqCst);
+    }
 }
 
 /// Start a request, superseding any request that is still running.
@@ -1598,8 +1663,17 @@ fn undo_clipboard(app: tauri::AppHandle) {
 
 fn hotkey_correct(app: tauri::AppHandle) {
     // Never block the Carbon event handler: waiting for the hotkey modifiers
-    // to come up plus polling the pasteboard can take ~2 s.
+    // to come up plus polling the pasteboard can take ~2 s. Ignore a second
+    // press until this copy finishes; the LLM call has its own busy flag.
+    if app
+        .state::<AppState>()
+        .capturing
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
     std::thread::spawn(move || {
+        let _capture = CaptureGuard(app.clone());
         if !accessibility_granted() {
             set_status(&app, "⚠ Accessibility");
             notify(
@@ -1620,6 +1694,15 @@ fn hotkey_correct(app: tauri::AppHandle) {
         {
             let released = keys::wait_for_modifier_release(1500);
             log::info!("hotkey: modifiers released={released}");
+            if !released {
+                set_status(&app, "✗ modifiers held");
+                notify(
+                    &app,
+                    "Correctr",
+                    "Release the hotkey modifiers, then press the shortcut again.",
+                );
+                return;
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(80));
 
@@ -1880,7 +1963,8 @@ fn get_hotkey(state: State<'_, AppState>) -> String {
 const DEFAULT_HOTKEY: &str = "Ctrl+Cmd+C";
 
 /// Canonical form for the global-shortcut plugin: `ctrl+cmd+c` — modifiers
-/// first, the key last. Returns empty when no key is present.
+/// first (deduped, in the order given), the key last. Returns empty when no
+/// non-modifier key is present.
 fn normalize_hotkey(hotkey: &str) -> String {
     // The Settings field accepts `Ctrl+Cmd+C` and `⌃⌘C` alike, so each glyph has
     // to become its own token — replacing the glyphs with separators would drop
@@ -1932,6 +2016,36 @@ fn canonical_hotkey(hotkey: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Full validation for the menu and Settings: parseable by the shortcut
+/// plugin and containing a modifier so the hotkey doesn't capture typing.
+fn validate_hotkey(hotkey: &str) -> Result<String, String> {
+    let shortcut = canonical_hotkey(hotkey)?;
+    let has_modifier = shortcut
+        .split('+')
+        .any(|part| matches!(part, "ctrl" | "cmd" | "alt" | "shift"));
+    if !has_modifier {
+        return Err("Hotkey must include a modifier (Ctrl, Cmd, Alt, or Shift)".into());
+    }
+    Ok(shortcut)
+}
+
+/// Rebind the configured shortcut after an Accessibility grant; an earlier
+/// registration can be stale once macOS has changed the trust decision.
+fn reregister_saved_hotkey(app: &tauri::AppHandle) -> Result<(), String> {
+    let raw = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .unwrap()
+        .hotkey
+        .clone();
+    let combo = validate_hotkey(&raw)?;
+    if app.global_shortcut().is_registered(combo.as_str()) {
+        let _ = app.global_shortcut().unregister(combo.as_str());
+    }
+    register_hotkey(app, &combo)
+}
+
 /// Registers `combo` and wires the handler. Both the startup path and Settings
 /// go through here, so the tray status always reflects what is really bound.
 fn register_hotkey(app: &tauri::AppHandle, combo: &str) -> Result<(), String> {
@@ -1956,8 +2070,8 @@ struct HotkeyStatus {
 
 #[tauri::command]
 fn hotkey_status(app: tauri::AppHandle) -> HotkeyStatus {
-    let combo = canonical_hotkey(&app.state::<AppState>().config.lock().unwrap().hotkey)
-        .unwrap_or_default();
+    let combo =
+        validate_hotkey(&app.state::<AppState>().config.lock().unwrap().hotkey).unwrap_or_default();
     HotkeyStatus {
         registered: !combo.is_empty() && app.global_shortcut().is_registered(combo.as_str()),
         accessibility: accessibility_granted(),
@@ -1967,7 +2081,7 @@ fn hotkey_status(app: tauri::AppHandle) -> HotkeyStatus {
 
 #[tauri::command]
 fn set_hotkey(app: tauri::AppHandle, hotkey: String) -> Result<String, String> {
-    let combo = canonical_hotkey(&hotkey)?;
+    let combo = validate_hotkey(&hotkey)?;
     let gs = app.global_shortcut();
     let old = app
         .state::<AppState>()
@@ -2114,13 +2228,21 @@ mod pasteboard_tests {
 
 #[cfg(test)]
 mod hotkey_tests {
-    use super::{canonical_hotkey, normalize_hotkey};
+    use super::{canonical_hotkey, normalize_hotkey, validate_hotkey};
 
     #[test]
     fn canonicalizes_modifiers_then_key() {
         assert_eq!(normalize_hotkey("Ctrl+Cmd+C"), "ctrl+cmd+c");
         assert_eq!(normalize_hotkey("  Control + Command + X "), "ctrl+cmd+x");
         assert_eq!(normalize_hotkey("Cmd+Shift+Z"), "cmd+shift+z");
+        assert_eq!(normalize_hotkey("C+Ctrl+Cmd"), "ctrl+cmd+c");
+    }
+
+    #[test]
+    fn validator_requires_a_modifier() {
+        assert!(validate_hotkey("C").is_err());
+        assert!(validate_hotkey("abc").is_err());
+        assert_eq!(validate_hotkey("Ctrl+Cmd+C").unwrap(), "ctrl+cmd+c");
     }
 
     #[test]
@@ -2192,6 +2314,7 @@ mod clipboard_tests {
 #[cfg(test)]
 mod generation_tests {
     use super::{abort_inflight_in, begin_request_in, clear_inflight_in, AppState, RequestTracker};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
     fn state() -> AppState {
@@ -2200,6 +2323,7 @@ mod generation_tests {
             undo_stack: Mutex::new(Vec::new()),
             target_app: Mutex::new(None),
             requests: RequestTracker::default(),
+            capturing: AtomicBool::new(false),
             inflight: Mutex::new(None),
             clipboard: Mutex::new(super::ClipboardGuard::default()),
             #[cfg(target_os = "macos")]

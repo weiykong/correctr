@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Correctr",
-  "version": "0.1.1",
   "identifier": "app.correctr",
   "build": {
     "frontendDist": "../dist",
@@ -20,6 +19,10 @@
     "active": true,
     "targets": ["app"],
     "resources": ["models"],
+    "publisher": "Weiykong",
+    "copyright": "Copyright © 2026 Weiykong",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

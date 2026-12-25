@@ -2,7 +2,8 @@
 //
 // Two threads, started together when the user enables the feature in the tray:
 //
-//   • tap thread    — a LISTEN-ONLY CGEventTap on keyDown events. It never
+//   • tap thread    — a LISTEN-ONLY CGEventTap on keyDown events (and mouse
+//     clicks, only to notice that the caret may have moved). It never
 //     blocks or modifies keystrokes (the app receives every key immediately);
 //     it only watches, accumulates the current word, and queues a correction
 //     request when a word is finished by a boundary character.
@@ -24,6 +25,9 @@
 //     window and only if nothing was typed in between.
 //   • Output gate: the replacement must be a single token within a small edit
 //     distance of the typed word. Anything else is dropped silently.
+//   • A fix or undo is dropped if there was any input — a key, a shortcut, a
+//     click — since the word it belongs to was finished.
+//   • Typed words are never written to the log.
 //   • Kill switch: the tray toggle and Ctrl+Cmd+L stop it instantly.
 //
 // Known limitation (documented, accepted for the MVP): with an IME active the
@@ -41,7 +45,7 @@ use tauri::Manager;
 
 use llama_cpp_2::{
     context::params::LlamaContextParams, llama_backend::LlamaBackend, llama_batch::LlamaBatch,
-    model::params::LlamaModelParams, model::LlamaModel, token::LlamaToken,
+    model::params::LlamaModelParams, model::LlamaModel, token::LlamaToken, LlamaCppError,
 };
 
 use crate::{accessibility_granted, notify};
@@ -55,6 +59,8 @@ const CG_EVENT_TAP_LOCATION: u32 = 0; // kCGHIDEventTap
 const CG_TAP_PLACE_HEAD: u32 = 0; // kCGHeadInsertEventTap
 const CG_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 const CG_EVENT_KEY_DOWN: i64 = 10; // kCGEventKeyDown
+const CG_EVENT_LEFT_MOUSE_DOWN: i64 = 1;
+const CG_EVENT_RIGHT_MOUSE_DOWN: i64 = 3;
 /// Delivered whatever the mask says when macOS switches the tap off — after a
 /// slow callback, or on secure-input toggles. Left alone, the tap stays dead.
 const CG_EVENT_TAP_DISABLED_BY_TIMEOUT: i64 = 0xFFFF_FFFE;
@@ -99,7 +105,7 @@ extern "C" {
         max_string_length: u64,
         actual_length: *mut u64,
         keyboard_translated_string: *mut u16,
-    ) -> i32;
+    );
     fn CGEventSourceCreate(state_id: i32) -> *mut std::ffi::c_void;
     fn CGEventCreateKeyboardEvent(
         source: *mut std::ffi::c_void,
@@ -141,15 +147,33 @@ extern "C" {
 
 // ── Events crossing the tap → worker channel ───────────────────────────────
 
+#[derive(Debug, PartialEq)]
 enum LiveEvent {
-    /// A word finished at a boundary character.
-    WordCompleted { word: String, boundary: char },
+    /// A word finished at a boundary character. `seq` is the input counter at
+    /// that moment: if it has moved on, the caret is no longer right after
+    /// the boundary and the word must not be touched.
+    WordCompleted {
+        word: String,
+        boundary: char,
+        seq: u64,
+    },
     /// The user hit Backspace right after a fix — revert it.
     UndoRequested {
         original: String,
         replacement: String,
         boundary: char,
+        seq: u64,
     },
+}
+
+/// One user input, as far as word tracking cares.
+enum Input<'a> {
+    Backspace,
+    /// The character(s) a key press produced (may be empty, e.g. dead keys).
+    Text(&'a str),
+    /// Anything that may move the caret or edit text in ways we cannot follow:
+    /// shortcut chords and mouse clicks.
+    Other,
 }
 
 #[derive(Clone)]
@@ -160,14 +184,87 @@ struct LastFix {
     at: Instant,
 }
 
-/// Typing state, mutated only by the tap callback (single thread).
+/// Typing state, fed by the tap callback; the worker reads `seq` and records
+/// `last_fix`.
 struct WordState {
     word: String,
-    /// Keystrokes typed since the last boundary. Anything nonzero invalidates
-    /// both a pending correction and the Backspace-undo window.
-    chars_since_boundary: usize,
+    /// Counts every user input, spaces and punctuation included. A fix deletes
+    /// a fixed number of characters before the caret, so *any* input since the
+    /// word was finished makes it unsafe to apply.
+    seq: u64,
     last_fix: Option<LastFix>,
     undo_window_ms: u64,
+}
+
+impl WordState {
+    fn new(undo_window_ms: u64) -> Self {
+        WordState {
+            word: String::new(),
+            seq: 0,
+            last_fix: None,
+            undo_window_ms,
+        }
+    }
+
+    fn on_input(&mut self, input: Input) -> Option<LiveEvent> {
+        self.seq += 1;
+        // Only a Backspace as the very next input undoes a fix.
+        let pending_fix = self.last_fix.take();
+
+        let text = match input {
+            Input::Other => {
+                self.word.clear();
+                return None;
+            }
+            Input::Backspace => {
+                self.word.clear();
+                let fix = pending_fix?;
+                if fix.at.elapsed().as_millis() >= u128::from(self.undo_window_ms) {
+                    return None;
+                }
+                return Some(LiveEvent::UndoRequested {
+                    original: fix.original,
+                    replacement: fix.replacement,
+                    boundary: fix.boundary,
+                    seq: self.seq,
+                });
+            }
+            Input::Text(text) => text,
+        };
+
+        let mut event = None;
+        for c in text.chars() {
+            // Only a boundary that is the last character typed leaves the
+            // caret where a fix expects it.
+            event = None;
+            if is_word_char(c) {
+                self.word.push(c);
+                continue;
+            }
+            let finished = std::mem::take(&mut self.word);
+            if is_boundary(c) && word_qualifies(&finished) {
+                event = Some(LiveEvent::WordCompleted {
+                    word: finished,
+                    boundary: c,
+                    seq: self.seq,
+                });
+            }
+        }
+        event
+    }
+
+    /// Remember a fix for the undo window — unless the user typed while it was
+    /// being applied, in which case Backspace must stay a plain Backspace.
+    fn record_fix(&mut self, seq: u64, original: &str, replacement: &str, boundary: char) {
+        if self.seq == seq {
+            self.last_fix = Some(LastFix {
+                original: original.to_string(),
+                replacement: replacement.to_string(),
+                boundary,
+                at: Instant::now(),
+            });
+        }
+    }
 }
 
 /// What the tap callback needs. One Arc is created in `start()` and shared:
@@ -406,70 +503,34 @@ extern "C" fn tap_callback(
         }
         return event;
     }
-    if event_type != CG_EVENT_KEY_DOWN {
-        return event;
-    }
     // Our own backspaces / retyped text: not the user's typing.
     if unsafe { CGEventGetIntegerValueField(event, CG_EVENT_SOURCE_USER_DATA) } == SYNTHETIC_MARK {
         return event;
     }
-    let flags = unsafe { CGEventGetFlags(event) };
-    if flags & (FLAG_CMD | FLAG_OPTION | FLAG_CONTROL) != 0 {
-        return event; // shortcut chord — not typing
-    }
-    let keycode = unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) };
 
-    let mut ws = match ctx.state.lock() {
-        Ok(g) => g,
-        // Poisoned: stay silent rather than panic inside a C callback.
-        Err(_) => return event,
-    };
-
-    // Consume any pending fix: only a Backspace as the very next key undoes it.
-    let pending_fix = ws.last_fix.take();
-
-    if keycode == VK_BACKSPACE as i64 {
-        if let Some(fix) = pending_fix {
-            if fix.at.elapsed().as_millis() < u128::from(ws.undo_window_ms)
-                && ws.chars_since_boundary == 0
-            {
-                let _ = ctx.tx.send(LiveEvent::UndoRequested {
-                    original: fix.original,
-                    replacement: fix.replacement,
-                    boundary: fix.boundary,
-                });
-            }
-        }
-        ws.word.clear();
-        ws.chars_since_boundary = 0;
-        return event;
-    }
-
-    // Extract the typed character(s) — layout- and shift-aware.
     let mut buf = [0u16; 16];
-    let mut actual = 0u64;
-    let ok = unsafe { CGEventKeyboardGetUnicodeString(event, 16, &mut actual, buf.as_mut_ptr()) };
-    let s = if ok != 0 && actual > 0 {
-        String::from_utf16_lossy(&buf[..(actual as usize).min(16)])
+    let typed;
+    // A mouse click may have moved the caret; a shortcut chord may do anything.
+    let untracked = event_type != CG_EVENT_KEY_DOWN
+        || unsafe { CGEventGetFlags(event) } & (FLAG_CMD | FLAG_OPTION | FLAG_CONTROL) != 0;
+    let input = if untracked {
+        Input::Other
+    } else if unsafe { CGEventGetIntegerValueField(event, CG_KEYBOARD_EVENT_KEYCODE) }
+        == VK_BACKSPACE as i64
+    {
+        Input::Backspace
     } else {
-        String::new()
+        // Extract the typed character(s) — layout- and shift-aware.
+        let mut actual = 0u64;
+        unsafe { CGEventKeyboardGetUnicodeString(event, 16, &mut actual, buf.as_mut_ptr()) };
+        typed = String::from_utf16_lossy(&buf[..(actual as usize).min(16)]);
+        Input::Text(&typed)
     };
 
-    for c in s.chars() {
-        if is_word_char(c) {
-            ws.word.push(c);
-            ws.chars_since_boundary += 1;
-        } else {
-            // Word finished (or junk between words): flush.
-            let finished = std::mem::take(&mut ws.word);
-            if !finished.is_empty() && is_boundary(c) && word_qualifies(&finished) {
-                let _ = ctx.tx.send(LiveEvent::WordCompleted {
-                    word: finished,
-                    boundary: c,
-                });
-            }
-            ws.word.clear();
-            ws.chars_since_boundary = 0;
+    // Poisoned: stay silent rather than panic inside a C callback.
+    if let Ok(mut ws) = ctx.state.lock() {
+        if let Some(ev) = ws.on_input(input) {
+            let _ = ctx.tx.send(ev);
         }
     }
     event
@@ -484,7 +545,9 @@ fn spawn_tap_thread(
     std::thread::spawn(move || {
         let refcon = Arc::into_raw(tap_ctx.clone()) as *mut std::ffi::c_void;
 
-        let mask: u64 = 1 << CG_EVENT_KEY_DOWN;
+        let mask: u64 = (1 << CG_EVENT_KEY_DOWN)
+            | (1 << CG_EVENT_LEFT_MOUSE_DOWN)
+            | (1 << CG_EVENT_RIGHT_MOUSE_DOWN);
         let tap = unsafe {
             CGEventTapCreate(
                 CG_EVENT_TAP_LOCATION,
@@ -565,16 +628,26 @@ fn spawn_worker_thread(
         };
 
         log::info!("live: loading model {}", model_path.display());
-        let backend = match LlamaBackend::init() {
-            Ok(b) => b,
-            Err(e) => {
-                abort_start(
-                    &app,
-                    &shutdown,
-                    "Live correction",
-                    &format!("Failed to init llama backend: {e}"),
-                );
+        // The backend is a process-wide singleton. After a quick off/on toggle
+        // the previous worker may still be holding it: wait for it to let go.
+        let backend = loop {
+            if shutdown.load(Ordering::SeqCst) {
                 return;
+            }
+            match LlamaBackend::init() {
+                Ok(b) => break b,
+                Err(LlamaCppError::BackendAlreadyInitialized) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    abort_start(
+                        &app,
+                        &shutdown,
+                        "Live correction",
+                        &format!("Failed to init llama backend: {e}"),
+                    );
+                    return;
+                }
             }
         };
         let model =
@@ -624,27 +697,35 @@ fn spawn_worker_thread(
             }
 
             match ev {
-                LiveEvent::WordCompleted { word, boundary } => {
-                    maybe_correct(&app, &tap_ctx, &mut ctx, &vocab, &word, boundary);
+                LiveEvent::WordCompleted {
+                    word,
+                    boundary,
+                    seq,
+                } => {
+                    maybe_correct(&app, &tap_ctx, &mut ctx, &vocab, &word, boundary, seq);
                 }
                 LiveEvent::UndoRequested {
                     original,
                     replacement,
                     boundary,
+                    seq,
                 } => {
-                    log::info!("live: undo {replacement:?} -> {original:?}");
-                    apply_fix(
-                        replacement.chars().count() + 1,
-                        &format!("{original}{boundary}"),
-                    );
-                    if let Ok(mut ws) = tap_ctx.state.lock() {
-                        ws.last_fix = None; // an undo must not offer another undo
+                    if is_stale(&tap_ctx, seq) {
+                        continue;
                     }
+                    log::info!("live: undo");
+                    let (n_backspaces, text) = undo_edit(&original, &replacement, boundary);
+                    apply_fix(n_backspaces, &text);
                 }
             }
         }
         log::info!("live: worker stopped");
     })
+}
+
+/// Has there been any user input since `seq`?
+fn is_stale(tap_ctx: &TapCtx, seq: u64) -> bool {
+    tap_ctx.state.lock().unwrap().seq != seq
 }
 
 /// Re-check every gate that depends on the outside world, then infer.
@@ -655,6 +736,7 @@ fn maybe_correct(
     vocab: &llama_cpp_2::vocab::LlamaVocab<'_>,
     word: &str,
     boundary: char,
+    seq: u64,
 ) {
     // App exclusion + frontmost re-check: the user may have switched apps while
     // the model was thinking — then a fix belongs to a different app.
@@ -677,7 +759,7 @@ fn maybe_correct(
     }
 
     // If the user typed on since the word finished, leave their text alone.
-    if tap_ctx.state.lock().unwrap().chars_since_boundary != 0 {
+    if is_stale(tap_ctx, seq) {
         log::debug!("live: skip — typing resumed before inference");
         return;
     }
@@ -700,23 +782,18 @@ fn maybe_correct(
 
     // Second staleness check, after inference (the common case: the user kept
     // typing while the model thought).
-    if tap_ctx.state.lock().unwrap().chars_since_boundary != 0 {
+    if is_stale(tap_ctx, seq) {
         log::debug!("live: skip — typing resumed during inference");
         return;
     }
 
-    log::info!("live: {word:?} -> {replacement:?} (in {bundle})");
-    // The word + the boundary char that already landed after it.
-    let n_backspaces = word.chars().count() + 1;
-    apply_fix(n_backspaces, &format!("{replacement}{boundary}"));
+    // Never log the words themselves: the log is a plain-text file.
+    log::info!("live: fix applied ({} ms)", t0.elapsed().as_millis());
+    let (n_backspaces, text) = fix_edit(word, &replacement, boundary);
+    apply_fix(n_backspaces, &text);
 
     if let Ok(mut ws) = tap_ctx.state.lock() {
-        ws.last_fix = Some(LastFix {
-            original: word.to_string(),
-            replacement: replacement.clone(),
-            boundary,
-            at: Instant::now(),
-        });
+        ws.record_fix(seq, word, &replacement, boundary);
     }
 }
 
@@ -762,6 +839,19 @@ fn generate(
             .trim()
             .to_string(),
     )
+}
+
+/// Backspace count and text that turn `word` + boundary into the replacement.
+fn fix_edit(word: &str, replacement: &str, boundary: char) -> (usize, String) {
+    // The word + the boundary char that already landed after it.
+    (word.chars().count() + 1, format!("{replacement}{boundary}"))
+}
+
+/// Backspace count and text that revert a fix. The tap is listen-only, so the
+/// Backspace that asked for the undo has already deleted the boundary: only
+/// the replacement itself is left to remove.
+fn undo_edit(original: &str, replacement: &str, boundary: char) -> (usize, String) {
+    (replacement.chars().count(), format!("{original}{boundary}"))
 }
 
 // ── Applying a fix with synthetic keystrokes ────────────────────────────────
@@ -819,9 +909,16 @@ fn post_key(src: *mut std::ffi::c_void, keycode: u16, text: Option<&[u16]>) {
 /// The worker could not start (model / backend failure). Without this, the
 /// tap thread kept watching every keystroke forever with no worker behind
 /// it, while the tray and config claimed live correction was on.
-fn abort_start(app: &tauri::AppHandle, shutdown: &AtomicBool, title: &str, body: &str) {
+fn abort_start(app: &tauri::AppHandle, shutdown: &Arc<AtomicBool>, title: &str, body: &str) {
     shutdown.store(true, Ordering::SeqCst); // stop the tap thread
-    if let Ok(mut ctrl) = app.state::<crate::AppState>().live.lock() {
+    {
+        let state = app.state::<crate::AppState>();
+        let mut ctrl = state.live.lock().unwrap();
+        // Already stopped, or superseded by a newer run: a late failure must
+        // not switch that run off.
+        if !ctrl.running || !Arc::ptr_eq(&ctrl.shutdown, shutdown) {
+            return;
+        }
         ctrl.running = false;
     }
     notify(app, title, body);
@@ -859,11 +956,11 @@ pub fn start(app: &tauri::AppHandle) {
     if ctrl.running {
         return;
     }
-    // Lock ordering note: `ctrl` (the AppState.live lock) is held while
-    // reading the config below, and the worker thread later locks the same
-    // control block from abort_start — that is safe only because `start`
-    // releases it before spawning, and abort_start never runs while `start`
-    // still holds it. Do not call abort_start from `start` itself.
+    // Lock ordering: `ctrl` (the AppState.live lock) is held until this
+    // function returns, across the config read and both spawns. A worker that
+    // fails at once therefore blocks in abort_start until `running` is set,
+    // and then clears it. Never take the live lock while holding the config
+    // lock, and never call abort_start from here — both would deadlock.
 
     let (tx, rx) = mpsc::channel();
     // A fresh flag per run: threads from a previous run may still be winding
@@ -872,12 +969,9 @@ pub fn start(app: &tauri::AppHandle) {
     ctrl.tx = Some(tx.clone());
 
     let tap_ctx = Arc::new(TapCtx {
-        state: Mutex::new(WordState {
-            word: String::new(),
-            chars_since_boundary: 0,
-            last_fix: None,
-            undo_window_ms: state.config.lock().unwrap().live_undo_window_ms,
-        }),
+        state: Mutex::new(WordState::new(
+            state.config.lock().unwrap().live_undo_window_ms,
+        )),
         tx: tx.clone(),
         tap: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -1029,6 +1123,120 @@ mod tests {
             extract_replacement("quik", "\"quick,\"").as_deref(),
             Some("quick")
         );
+    }
+
+    /// A text field plus the tap watching it. Like the real listen-only tap,
+    /// every user key reaches the field whether or not it triggers an event.
+    struct Field {
+        text: String,
+        ws: WordState,
+    }
+
+    impl Field {
+        fn new() -> Self {
+            Field {
+                text: String::new(),
+                ws: WordState::new(60_000),
+            }
+        }
+
+        fn type_text(&mut self, s: &str) -> Option<LiveEvent> {
+            let mut last = None;
+            for c in s.chars() {
+                self.text.push(c);
+                last = self
+                    .ws
+                    .on_input(Input::Text(c.encode_utf8(&mut [0; 4])))
+                    .or(last);
+            }
+            last
+        }
+
+        fn backspace(&mut self) -> Option<LiveEvent> {
+            self.text.pop();
+            self.ws.on_input(Input::Backspace)
+        }
+
+        fn apply(&mut self, (n_backspaces, text): (usize, String)) {
+            for _ in 0..n_backspaces {
+                self.text.pop();
+            }
+            self.text.push_str(&text);
+        }
+
+        /// What the worker does with a finished word, minus the model.
+        /// Returns whether the fix was applied.
+        fn fix(&mut self, ev: LiveEvent, replacement: &str) -> bool {
+            let LiveEvent::WordCompleted {
+                word,
+                boundary,
+                seq,
+            } = ev
+            else {
+                panic!("not a finished word: {ev:?}");
+            };
+            if self.ws.seq != seq {
+                return false;
+            }
+            self.apply(fix_edit(&word, replacement, boundary));
+            self.ws.record_fix(seq, &word, replacement, boundary);
+            true
+        }
+    }
+
+    #[test]
+    fn undo_restores_exactly_what_was_typed() {
+        let mut f = Field::new();
+        let ev = f.type_text("see teh ").unwrap();
+        assert!(f.fix(ev, "the"));
+        assert_eq!(f.text, "see the ");
+
+        let Some(LiveEvent::UndoRequested {
+            original,
+            replacement,
+            boundary,
+            ..
+        }) = f.backspace()
+        else {
+            panic!("Backspace right after a fix must undo it");
+        };
+        f.apply(undo_edit(&original, &replacement, boundary));
+        assert_eq!(f.text, "see teh ");
+        // An undo does not offer another undo.
+        assert_eq!(f.backspace(), None);
+    }
+
+    #[test]
+    fn any_input_after_the_word_drops_the_fix() {
+        for typed in ["see teh, ", "see teh  ", "see teh...", "see teh x"] {
+            let mut f = Field::new();
+            let ev = f.type_text(typed).unwrap();
+            assert!(!f.fix(ev, "the"), "{typed:?}");
+            assert_eq!(f.text, typed);
+        }
+        // Shortcuts and mouse clicks can move the caret.
+        let mut f = Field::new();
+        let ev = f.type_text("see teh ").unwrap();
+        f.ws.on_input(Input::Other);
+        assert!(!f.fix(ev, "the"));
+    }
+
+    #[test]
+    fn undo_is_only_offered_to_the_very_next_input() {
+        // Something else came first.
+        let mut f = Field::new();
+        let ev = f.type_text("teh ").unwrap();
+        assert!(f.fix(ev, "the"));
+        f.ws.on_input(Input::Other);
+        assert_eq!(f.backspace(), None);
+
+        // The user typed while the fix was being applied.
+        let mut ws = WordState::new(60_000);
+        ws.on_input(Input::Text("teh "));
+        let seq = ws.seq;
+        ws.on_input(Input::Text("x"));
+        ws.record_fix(seq, "teh", "the", ' ');
+        assert_eq!(ws.on_input(Input::Backspace), None);
     }
 
     #[test]

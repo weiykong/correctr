@@ -552,8 +552,9 @@ fn spawn_worker_thread(
         let model_path = match model_path(&app) {
             Some(p) => p,
             None => {
-                notify(
+                abort_start(
                     &app,
+                    &shutdown,
                     "Live correction: model missing",
                     &format!(
                         "Run scripts/fetch-model.sh to download {MODEL_FILE}, then toggle it on again."
@@ -567,8 +568,9 @@ fn spawn_worker_thread(
         let backend = match LlamaBackend::init() {
             Ok(b) => b,
             Err(e) => {
-                notify(
+                abort_start(
                     &app,
+                    &shutdown,
                     "Live correction",
                     &format!("Failed to init llama backend: {e}"),
                 );
@@ -579,8 +581,9 @@ fn spawn_worker_thread(
             match LlamaModel::load_from_file(&backend, &model_path, &LlamaModelParams::default()) {
                 Ok(m) => m,
                 Err(e) => {
-                    notify(
+                    abort_start(
                         &app,
+                        &shutdown,
                         "Live correction",
                         &format!("Failed to load model: {e}"),
                     );
@@ -593,8 +596,9 @@ fn spawn_worker_thread(
         ) {
             Ok(c) => c,
             Err(e) => {
-                notify(
+                abort_start(
                     &app,
+                    &shutdown,
                     "Live correction",
                     &format!("Failed to create context: {e}"),
                 );
@@ -769,8 +773,11 @@ fn generate(
 /// corrected word onto the next one. Typed characters are inserted verbatim,
 /// and the user's clipboard is never touched.
 fn apply_fix(n_backspaces: usize, text: &str) {
+    // One event source for the whole fix — creating and releasing one per
+    // keystroke is measurable churn on the apply path (dozens of keys).
+    let src = unsafe { CGEventSourceCreate(CG_EVENT_SOURCE_STATE_PRIVATE) };
     for _ in 0..n_backspaces {
-        post_key(VK_BACKSPACE, None);
+        post_key(src, VK_BACKSPACE, None);
     }
     for c in text.chars() {
         let code = match c {
@@ -780,15 +787,18 @@ fn apply_fix(n_backspaces: usize, text: &str) {
             _ => 0,
         };
         let mut units = [0u16; 2];
-        post_key(code, Some(c.encode_utf16(&mut units)));
+        post_key(src, code, Some(c.encode_utf16(&mut units)));
+    }
+    if !src.is_null() {
+        unsafe { CFRelease(src) };
     }
 }
 
-/// One marked keypress (down + up, no modifiers). With `text`, the event
-/// carries that Unicode string, which the receiving app inserts as typed.
-fn post_key(keycode: u16, text: Option<&[u16]>) {
+/// One marked keypress (down + up, no modifiers) on the given event source.
+/// With `text`, the event carries that Unicode string, which the receiving
+/// app inserts as typed.
+fn post_key(src: *mut std::ffi::c_void, keycode: u16, text: Option<&[u16]>) {
     unsafe {
-        let src = CGEventSourceCreate(CG_EVENT_SOURCE_STATE_PRIVATE);
         for down in [true, false] {
             let ev = CGEventCreateKeyboardEvent(src, keycode, down);
             if ev.is_null() {
@@ -803,10 +813,19 @@ fn post_key(keycode: u16, text: Option<&[u16]>) {
             CFRelease(ev);
             std::thread::sleep(Duration::from_millis(2));
         }
-        if !src.is_null() {
-            CFRelease(src);
-        }
     }
+}
+
+/// The worker could not start (model / backend failure). Without this, the
+/// tap thread kept watching every keystroke forever with no worker behind
+/// it, while the tray and config claimed live correction was on.
+fn abort_start(app: &tauri::AppHandle, shutdown: &AtomicBool, title: &str, body: &str) {
+    shutdown.store(true, Ordering::SeqCst); // stop the tap thread
+    if let Ok(mut ctrl) = app.state::<crate::AppState>().live.lock() {
+        ctrl.running = false;
+    }
+    notify(app, title, body);
+    revert_flag(app); // saved flag + tray back to "off"
 }
 
 // ── Public control API ──────────────────────────────────────────────────────
@@ -840,6 +859,11 @@ pub fn start(app: &tauri::AppHandle) {
     if ctrl.running {
         return;
     }
+    // Lock ordering note: `ctrl` (the AppState.live lock) is held while
+    // reading the config below, and the worker thread later locks the same
+    // control block from abort_start — that is safe only because `start`
+    // releases it before spawning, and abort_start never runs while `start`
+    // still holds it. Do not call abort_start from `start` itself.
 
     let (tx, rx) = mpsc::channel();
     // A fresh flag per run: threads from a previous run may still be winding

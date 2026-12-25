@@ -94,6 +94,38 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#039;");
 }
 
+function diffToHtml(diff: DiffWord[]): string {
+  return diff
+    .map((d) => {
+      if (d.type === "same") return escapeHtml(d.text);
+      if (d.type === "add") return `<span class="diff-add">${escapeHtml(d.text)}</span>`;
+      if (d.type === "del") return `<span class="diff-del">${escapeHtml(d.text)}</span>`;
+      return "";
+    })
+    .join("");
+}
+
+// Streaming chunks arrive far faster than the diff needs recomputing — the
+// word-level DP is O(words²) and a full innerHTML rewrite per chunk stalls
+// the panel on long texts. Coalesce a burst of chunks into one render.
+let diffRenderTimer: number | undefined;
+
+function renderDiffThrottled(): void {
+  if (diffRenderTimer !== undefined) return;
+  diffRenderTimer = window.setTimeout(() => {
+    diffRenderTimer = undefined;
+    renderDiffNow();
+  }, 100);
+}
+
+function renderDiffNow(): void {
+  const viewDiff = document.getElementById("view-diff");
+  if (!viewDiff) return;
+  const diff = computeDiff(originalText, currentResult);
+  viewDiff.innerHTML = diffToHtml(diff);
+  adjustWindowSize();
+}
+
 // Word-level diff calculation
 function computeDiff(orig: string, curr: string): DiffWord[] {
   const origWords = orig.split(/(\s+)/);
@@ -146,14 +178,7 @@ function computeDiff(orig: string, curr: string): DiffWord[] {
 
 function renderUI(): void {
   const diff = computeDiff(originalText, currentResult);
-  const diffHtml = diff
-    .map((d) => {
-      if (d.type === "same") return escapeHtml(d.text);
-      if (d.type === "add") return `<span class="diff-add">${escapeHtml(d.text)}</span>`;
-      if (d.type === "del") return `<span class="diff-del">${escapeHtml(d.text)}</span>`;
-      return "";
-    })
-    .join("");
+  const diffHtml = diffToHtml(diff);
 
   app.innerHTML = `
     <div class="popover-container">
@@ -228,22 +253,14 @@ async function initListeners() {
 
   await listen<string>("preview-chunk", (event) => {
     currentResult += event.payload;
-    const viewDiff = document.getElementById("view-diff");
-    if (viewDiff) {
-      const diff = computeDiff(originalText, currentResult);
-      viewDiff.innerHTML = diff
-        .map((d) => {
-          if (d.type === "same") return escapeHtml(d.text);
-          if (d.type === "add") return `<span class="diff-add">${escapeHtml(d.text)}</span>`;
-          if (d.type === "del") return `<span class="diff-del">${escapeHtml(d.text)}</span>`;
-          return "";
-        })
-        .join("");
-      adjustWindowSize();
-    }
+    renderDiffThrottled();
   });
 
   await listen<string>("preview-done", (event) => {
+    // Drop a still-pending throttled render — renderUI() below repaints the
+    // complete diff anyway.
+    window.clearTimeout(diffRenderTimer);
+    diffRenderTimer = undefined;
     isStreaming = false;
     currentResult = event.payload;
     renderUI();

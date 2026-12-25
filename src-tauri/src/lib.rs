@@ -692,14 +692,22 @@ fn write_clipboard(app: &tauri::AppHandle, text: &str) -> Result<(), String> {
 }
 
 const UNDO_LIMIT: usize = 20;
+/// Total characters the undo stack may pin. Entries are whole clipboard
+/// texts; without a size cap, twenty full-page corrections keep megabytes
+/// alive for the lifetime of the app (the stack never shrinks on its own).
+const UNDO_MAX_CHARS: usize = 500_000;
 
 fn push_undo(stack: &Mutex<Vec<String>>, text: &str) {
     let mut stack = stack.lock().unwrap();
-    if stack.last().map(String::as_str) != Some(text) {
-        stack.push(text.to_string());
-        if stack.len() > UNDO_LIMIT {
-            stack.remove(0);
-        }
+    if stack.last().map(String::as_str) == Some(text) {
+        return;
+    }
+    stack.push(text.to_string());
+    let mut total: usize = stack.iter().map(|s| s.chars().count()).sum();
+    // Always keep at least the newest entry, even if it alone exceeds the cap.
+    while stack.len() > 1 && (stack.len() > UNDO_LIMIT || total > UNDO_MAX_CHARS) {
+        total -= stack[0].chars().count();
+        stack.remove(0);
     }
 }
 
@@ -2281,5 +2289,28 @@ mod undo_tests {
         assert_eq!(s.len(), UNDO_LIMIT);
         assert_eq!(s[0], "v5"); // the five oldest were dropped
         assert_eq!(s[s.len() - 1], format!("v{}", UNDO_LIMIT + 4));
+    }
+
+    #[test]
+    fn caps_by_total_size_keeping_newest() {
+        let stack = Mutex::new(Vec::new());
+        let entry = "x".repeat(400_000);
+        push_undo(&stack, &entry);
+        push_undo(&stack, &entry); // 800k chars > UNDO_MAX_CHARS
+        push_undo(&stack, &entry);
+        {
+            let s = stack.lock().unwrap();
+            // Each eviction targets the oldest; only what fits the cap survives.
+            assert_eq!(s.len(), 1);
+            assert_eq!(s[0], entry);
+        }
+        // A single oversized entry is never dropped entirely: it stays even
+        // when it alone exceeds the cap. (The guard above is dropped first —
+        // push_undo takes the same lock.)
+        let entry2 = "y".repeat(600_000);
+        push_undo(&stack, &entry2);
+        let s = stack.lock().unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0], entry2);
     }
 }

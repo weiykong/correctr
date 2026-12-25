@@ -1,6 +1,7 @@
 use futures_util::StreamExt;
 use reqwest::{Client, Request, Response, StatusCode};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -181,6 +182,67 @@ fn partial_suffix_len(text: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Decodes streaming byte chunks into UTF-8 text without corrupting a
+/// multi-byte character that was split across chunks.
+///
+/// TCP/SSE chunks cut wherever they like; `String::from_utf8_lossy` on each
+/// chunk in isolation turned the split halves of `é`, `中`, `🎉`… into U+FFFD
+/// replacement characters in the middle of the user's translated text. This
+/// holds the trailing partial character back until its rest arrives.
+struct Utf8Chunks {
+    buf: Vec<u8>,
+}
+
+impl Utf8Chunks {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    /// Feed one chunk, get back the text that is now known to be complete.
+    fn push(&mut self, chunk: &[u8]) -> String {
+        self.buf.extend_from_slice(chunk);
+        let mut out = String::new();
+        while !self.buf.is_empty() {
+            match std::str::from_utf8(&self.buf) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.buf.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(std::str::from_utf8(&self.buf[..valid]).unwrap_or_default());
+                        self.buf.drain(..valid);
+                        continue;
+                    }
+                    // The error is at byte 0. Hold it back while it could
+                    // still grow into a valid multi-byte char (a `None`
+                    // error_len and fewer than 4 bytes buffered); anything
+                    // else is genuinely invalid — decode the byte lossily
+                    // and move on, so a corrupt byte early in a long stream
+                    // cannot wedge the decoder and swallow the rest.
+                    if e.error_len().is_some() || self.buf.len() >= 4 {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        self.buf.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush at end of stream: bytes still held back are invalid UTF-8, so
+    /// decode them lossily rather than dropping them.
+    fn finish(&mut self) -> String {
+        let out = String::from_utf8_lossy(&self.buf).into_owned();
+        self.buf.clear();
+        out
+    }
+}
+
 /// Accumulates the model output and hands the caller the visible part only,
 /// with reasoning blocks stripped as they arrive.
 struct StreamSink<'a, F: FnMut(&str) + Send> {
@@ -217,11 +279,19 @@ impl<'a, F: FnMut(&str) + Send> StreamSink<'a, F> {
 }
 
 pub fn client() -> Client {
-    Client::builder()
-        .timeout(Duration::from_secs(180))
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_default()
+    // One shared client: a fresh Client per request meant a fresh connection
+    // pool per request — no keep-alive reuse and a pool to tear down every
+    // time. Client is an Arc; the clone is cheap.
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(180))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 pub fn http_error(provider: &str, status: u16, body: &str) -> String {
@@ -373,11 +443,11 @@ where
     let mut stream = resp.bytes_stream();
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
+    let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
-        let s = String::from_utf8_lossy(&chunk);
-        line_buf.push_str(&s);
+        line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
             let line = line_buf[..pos].trim().to_string();
@@ -405,6 +475,10 @@ where
             }
         }
     }
+
+    line_buf.push_str(&utf8.finish());
+    // The flushed tail has no trailing newline and SSE frames always end in
+    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -445,11 +519,11 @@ where
     let mut stream = resp.bytes_stream();
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
+    let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
-        let s = String::from_utf8_lossy(&chunk);
-        line_buf.push_str(&s);
+        line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
             let line = line_buf[..pos].trim().to_string();
@@ -475,6 +549,10 @@ where
             }
         }
     }
+
+    line_buf.push_str(&utf8.finish());
+    // The flushed tail has no trailing newline and SSE frames always end in
+    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -514,11 +592,11 @@ where
     let mut stream = resp.bytes_stream();
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
+    let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
-        let s = String::from_utf8_lossy(&chunk);
-        line_buf.push_str(&s);
+        line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
             let line = line_buf[..pos].trim().to_string();
@@ -549,6 +627,10 @@ where
             }
         }
     }
+
+    line_buf.push_str(&utf8.finish());
+    // The flushed tail has no trailing newline and SSE frames always end in
+    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -582,11 +664,11 @@ where
     let mut stream = resp.bytes_stream();
     let mut sink = StreamSink::new(on_chunk);
     let mut line_buf = String::new();
+    let mut utf8 = Utf8Chunks::new();
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| format!("Stream error: {e}"))?;
-        let s = String::from_utf8_lossy(&chunk);
-        line_buf.push_str(&s);
+        line_buf.push_str(&utf8.push(&chunk));
 
         while let Some(pos) = line_buf.find('\n') {
             let line = line_buf[..pos].trim().to_string();
@@ -602,6 +684,10 @@ where
             }
         }
     }
+
+    line_buf.push_str(&utf8.finish());
+    // The flushed tail has no trailing newline and SSE frames always end in
+    // one, so it carries no complete frame — nothing further to parse here.
 
     Ok(sink.finish())
 }
@@ -665,6 +751,38 @@ pub async fn list_models(r: &Resolved) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_chunks_survive_split_multibyte_chars() {
+        // "中" is 3 bytes: a chunk boundary inside it used to become U+FFFD.
+        let mut d = Utf8Chunks::new();
+        let s = "a中b🎉";
+        let bytes = s.as_bytes();
+        let mut out = d.push(&bytes[..4]);
+        out.push_str(&d.push(&bytes[4..9]));
+        out.push_str(&d.finish());
+        assert_eq!(out, s);
+    }
+
+    #[test]
+    fn utf8_chunks_do_not_wedge_on_invalid_bytes() {
+        // A byte that can never start a character must be decoded lossily
+        // and dropped, not held back forever (which would grow the buffer
+        // unboundedly and swallow the rest of the stream).
+        let mut d = Utf8Chunks::new();
+        let mut out = d.push(&[0xFF, b'o']);
+        out.push_str(&d.push(b"k"));
+        assert_eq!(out, "\u{FFFD}ok");
+    }
+
+    #[test]
+    fn utf8_chunks_pass_ascii_through_unchanged() {
+        let mut d = Utf8Chunks::new();
+        let mut out = d.push(b"hello ");
+        out.push_str(&d.push(b"world"));
+        out.push_str(&d.finish());
+        assert_eq!(out, "hello world");
+    }
 
     #[test]
     fn strip_think_blocks_closed() {

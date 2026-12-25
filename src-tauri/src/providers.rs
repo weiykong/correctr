@@ -754,14 +754,17 @@ mod tests {
 
     #[test]
     fn utf8_chunks_survive_split_multibyte_chars() {
-        // "中" is 3 bytes: a chunk boundary inside it used to become U+FFFD.
-        let mut d = Utf8Chunks::new();
-        let s = "a中b🎉";
+        // A chunk boundary inside a character used to become U+FFFD: cut at
+        // every byte position, inside "é", "中" and "🎉" included.
+        let s = "aé中b🎉";
         let bytes = s.as_bytes();
-        let mut out = d.push(&bytes[..4]);
-        out.push_str(&d.push(&bytes[4..9]));
-        out.push_str(&d.finish());
-        assert_eq!(out, s);
+        for cut in 0..=bytes.len() {
+            let mut d = Utf8Chunks::new();
+            let mut out = d.push(&bytes[..cut]);
+            out.push_str(&d.push(&bytes[cut..]));
+            out.push_str(&d.finish());
+            assert_eq!(out, s, "cut at byte {cut}");
+        }
     }
 
     #[test]

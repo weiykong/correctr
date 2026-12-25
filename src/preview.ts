@@ -267,6 +267,9 @@ async function initListeners() {
   });
 
   await listen<string>("preview-error", (event) => {
+    // A still-pending throttled render would paint the diff over the error.
+    window.clearTimeout(diffRenderTimer);
+    diffRenderTimer = undefined;
     isStreaming = false;
     const viewDiff = document.getElementById("view-diff");
     if (viewDiff) {

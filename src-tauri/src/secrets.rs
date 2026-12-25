@@ -6,7 +6,7 @@
 //! real Keychain.
 
 use crate::config::Config;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 pub const KEYCHAIN_SERVICE: &str = "app.correctr";
 
@@ -78,7 +78,15 @@ pub fn migrate_plaintext(cfg: &mut Config, store: &dyn SecretStore) -> Result<bo
 
 /// Fill empty secret fields from the store. A value already in `cfg` (a
 /// plaintext key that could not be migrated) is left alone.
-pub fn hydrate(cfg: &mut Config, store: &dyn SecretStore) -> Result<(), String> {
+///
+/// Every account whose key ends up in `cfg` is added to `known`. An account
+/// that could not be read is not, so [`persist_secrets`] will not mistake its
+/// empty field for a key the user cleared.
+pub fn hydrate(
+    cfg: &mut Config,
+    store: &dyn SecretStore,
+    known: &mut BTreeSet<String>,
+) -> Result<(), String> {
     let mut ids: Vec<String> = BUILTIN_IDS.iter().map(|id| (*id).to_string()).collect();
     for id in cfg.api_keys.keys() {
         if !ids.iter().any(|existing| existing == id) {
@@ -88,22 +96,26 @@ pub fn hydrate(cfg: &mut Config, store: &dyn SecretStore) -> Result<(), String> 
     for id in ids {
         let current = cfg.api_keys.get(&id).map(|value| value.trim().to_string());
         if current.as_deref().is_some_and(|value| !value.is_empty()) {
+            known.insert(provider_account(&id));
             continue;
         }
         if let Some(key) = store.get(&provider_account(&id))? {
             let key = key.trim().to_string();
             if !key.is_empty() {
+                known.insert(provider_account(&id));
                 cfg.api_keys.insert(id, key);
             }
         }
     }
     for provider in &mut cfg.custom_providers {
         if !provider.api_key.trim().is_empty() {
+            known.insert(custom_account(&provider.id));
             continue;
         }
         if let Some(key) = store.get(&custom_account(&provider.id))? {
             let key = key.trim().to_string();
             if !key.is_empty() {
+                known.insert(custom_account(&provider.id));
                 provider.api_key = key;
             }
         }
@@ -111,52 +123,53 @@ pub fn hydrate(cfg: &mut Config, store: &dyn SecretStore) -> Result<(), String> 
     Ok(())
 }
 
-/// Write the current secrets and delete ones that were removed.
+/// Write the current secrets and delete the ones the user removed.
+///
+/// An empty key is deleted only if its account is in `known`, meaning this
+/// session loaded or saved it. Otherwise it may be empty because the Keychain
+/// could not be read, and deleting it would destroy a key the user still has.
 /// `previous_custom_ids` are the custom provider ids currently on disk, so a
 /// provider that disappeared can have its Keychain item removed.
 pub fn persist_secrets(
     cfg: &Config,
     previous_custom_ids: &[String],
     store: &dyn SecretStore,
+    known: &mut BTreeSet<String>,
 ) -> Result<(), String> {
-    let mut seen_builtin = HashSet::new();
-    for id in BUILTIN_IDS {
-        seen_builtin.insert((*id).to_string());
-        match nonempty(cfg.api_keys.get(*id)) {
-            Some(key) => store.set(&provider_account(id), key)?,
-            None => store.delete(&provider_account(id))?,
-        }
-    }
-    for (id, key) in &cfg.api_keys {
-        if seen_builtin.contains(id) {
-            continue;
-        }
-        match nonempty(Some(key)) {
-            Some(secret) => store.set(&provider_account(id), secret)?,
-            None => store.delete(&provider_account(id))?,
+    let builtin = cfg
+        .api_keys
+        .iter()
+        .map(|(id, key)| (provider_account(id), key));
+    let custom = cfg
+        .custom_providers
+        .iter()
+        .map(|provider| (custom_account(&provider.id), &provider.api_key));
+    let mut present = BTreeSet::new();
+    for (account, key) in builtin.chain(custom) {
+        if let Some(key) = nonempty(key) {
+            store.set(&account, key)?;
+            known.insert(account.clone());
+            present.insert(account);
         }
     }
 
-    let current: HashSet<&str> = cfg.custom_providers.iter().map(|p| p.id.as_str()).collect();
-    for id in previous_custom_ids {
-        if !current.contains(id.as_str()) {
-            store.delete(&custom_account(id))?;
-        }
-    }
-    for provider in &cfg.custom_providers {
-        match nonempty(Some(&provider.api_key)) {
-            Some(key) => store.set(&custom_account(&provider.id), key)?,
-            None => store.delete(&custom_account(&provider.id))?,
-        }
+    let mut removed: BTreeSet<String> = known.difference(&present).cloned().collect();
+    removed.extend(
+        previous_custom_ids
+            .iter()
+            .filter(|id| !cfg.custom_providers.iter().any(|p| &p.id == *id))
+            .map(|id| custom_account(id)),
+    );
+    for account in removed {
+        store.delete(&account)?;
+        known.remove(&account);
     }
     Ok(())
 }
 
-fn nonempty(value: Option<&String>) -> Option<&str> {
-    value
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+fn nonempty(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
 }
 
 #[cfg(test)]
@@ -242,7 +255,7 @@ mod tests {
         assert!(cfg.custom_providers[0].api_key.is_empty());
         assert!(!migrate_plaintext(&mut cfg, &store).unwrap());
 
-        hydrate(&mut cfg, &store).unwrap();
+        hydrate(&mut cfg, &store, &mut BTreeSet::new()).unwrap();
         assert_eq!(
             cfg.api_keys.get("openai").map(String::as_str),
             Some("sk-live")
@@ -264,13 +277,14 @@ mod tests {
 
     #[test]
     fn persist_removes_cleared_and_deleted_secrets() {
+        let mut known = BTreeSet::new();
         let store = MemoryStore::new();
         let cfg = sample();
-        persist_secrets(&cfg, &["gone".into()], &store).unwrap();
+        persist_secrets(&cfg, &["gone".into()], &store, &mut known).unwrap();
         store.set(&custom_account("gone"), "stale").unwrap();
         // The id was not current, so the next persist deletes it. Seed it
         // first, then persist again with the same previous-id list.
-        persist_secrets(&cfg, &["gone".into()], &store).unwrap();
+        persist_secrets(&cfg, &["gone".into()], &store, &mut known).unwrap();
         assert_eq!(
             store.get(&provider_account("openai")).unwrap().as_deref(),
             Some("sk-live")
@@ -280,7 +294,7 @@ mod tests {
         let mut cleared = cfg.clone();
         cleared.api_keys.clear();
         cleared.custom_providers[0].api_key.clear();
-        persist_secrets(&cleared, &["local".into()], &store).unwrap();
+        persist_secrets(&cleared, &["local".into()], &store, &mut known).unwrap();
         assert!(store.get(&provider_account("openai")).unwrap().is_none());
         assert!(store.get(&custom_account("local")).unwrap().is_none());
     }
@@ -289,16 +303,88 @@ mod tests {
     fn disk_roundtrip_restores_keys_from_the_store() {
         let store = MemoryStore::new();
         let cfg = sample();
-        persist_secrets(&cfg, &[], &store).unwrap();
+        persist_secrets(&cfg, &[], &store, &mut BTreeSet::new()).unwrap();
         let json = serde_json::to_string(&redact(&cfg)).unwrap();
         assert!(!json.contains("sk-live"));
         let mut loaded: Config = serde_json::from_str(&json).unwrap();
-        hydrate(&mut loaded, &store).unwrap();
+        hydrate(&mut loaded, &store, &mut BTreeSet::new()).unwrap();
         assert_eq!(
             loaded.api_keys.get("openai").map(String::as_str),
             Some("sk-live")
         );
         assert_eq!(loaded.custom_providers[0].api_key, "local-secret");
         assert_eq!(loaded.provider, cfg.provider);
+    }
+
+    /// Reads fail for one account, as when the user denies its prompt.
+    struct DeniedStore<'a>(&'a MemoryStore, String);
+
+    impl SecretStore for DeniedStore<'_> {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            if account == self.1 {
+                return Err("keychain denied".into());
+            }
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), String> {
+            self.0.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), String> {
+            self.0.delete(account)
+        }
+    }
+
+    #[test]
+    fn keys_that_could_not_be_read_survive_a_later_save() {
+        for denied in [provider_account("openai"), custom_account("local")] {
+            let store = MemoryStore::new();
+            persist_secrets(&sample(), &[], &store, &mut BTreeSet::new()).unwrap();
+
+            // Launch with access denied, then save once access works again.
+            let mut known = BTreeSet::new();
+            let mut cfg = redact(&sample());
+            hydrate(&mut cfg, &DeniedStore(&store, denied.clone()), &mut known).unwrap_err();
+            persist_secrets(&cfg, &["local".into()], &store, &mut known).unwrap();
+
+            let stored = |account: &str| store.get(account).unwrap();
+            assert_eq!(
+                stored(&provider_account("openai")).as_deref(),
+                Some("sk-live"),
+                "{denied} denied"
+            );
+            assert_eq!(
+                stored(&custom_account("local")).as_deref(),
+                Some("local-secret"),
+                "{denied} denied"
+            );
+        }
+    }
+
+    #[test]
+    fn clearing_a_loaded_key_deletes_it() {
+        let store = MemoryStore::new();
+        persist_secrets(&sample(), &[], &store, &mut BTreeSet::new()).unwrap();
+
+        let mut known = BTreeSet::new();
+        let mut cfg = redact(&sample());
+        hydrate(&mut cfg, &store, &mut known).unwrap();
+        cfg.api_keys.remove("openai");
+        cfg.custom_providers[0].api_key.clear();
+        persist_secrets(&cfg, &["local".into()], &store, &mut known).unwrap();
+
+        assert!(store.inner.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn removing_a_provider_deletes_its_key_even_if_unread() {
+        let store = MemoryStore::new();
+        persist_secrets(&sample(), &[], &store, &mut BTreeSet::new()).unwrap();
+
+        let mut cfg = redact(&sample());
+        cfg.custom_providers.clear();
+        persist_secrets(&cfg, &["local".into()], &store, &mut BTreeSet::new()).unwrap();
+
+        assert!(store.get(&custom_account("local")).unwrap().is_none());
+        assert!(store.get(&provider_account("openai")).unwrap().is_some());
     }
 }

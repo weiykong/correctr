@@ -34,8 +34,9 @@ A key saved in Settings takes priority over the environment variable.
 
 The app is ad-hoc signed, so the Keychain may ask for permission again after
 an update (the code signature changed). Denying that prompt leaves the key
-unavailable until you allow it. Uninstalling the app does not delete Keychain
-items; remove them in Keychain Access if you want them gone.
+unavailable until you allow it, but does not delete it. Uninstalling the app
+does not delete Keychain items; remove them in Keychain Access if you want them
+gone.
 
 Do not paste API keys into issues, pull requests, screenshots, or logs.
 

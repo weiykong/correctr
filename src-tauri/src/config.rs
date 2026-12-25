@@ -163,6 +163,12 @@ fn write_config_file(cfg: &Config) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Keychain accounts whose key this session has loaded or saved. Only these
+/// may be deleted when their key is empty; see `secrets::persist_secrets`.
+#[cfg(target_os = "macos")]
+static KNOWN_KEYS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 /// Load preferences and fill API keys from the Keychain.
 ///
 /// The string is a warning for the user when a key could not be moved or read.
@@ -172,11 +178,12 @@ pub fn load() -> (Config, Option<String>) {
     {
         let mut cfg = read_config_file();
         let store = crate::keychain::KeychainStore;
+        let mut known = KNOWN_KEYS.lock().unwrap();
         match crate::secrets::migrate_plaintext(&mut cfg, &store) {
             Ok(changed) => {
                 if changed {
                     if let Err(err) = write_config_file(&cfg) {
-                        let _ = crate::secrets::hydrate(&mut cfg, &store);
+                        let _ = crate::secrets::hydrate(&mut cfg, &store, &mut known);
                         return (
                             cfg,
                             Some(format!(
@@ -185,7 +192,7 @@ pub fn load() -> (Config, Option<String>) {
                         );
                     }
                 }
-                if let Err(err) = crate::secrets::hydrate(&mut cfg, &store) {
+                if let Err(err) = crate::secrets::hydrate(&mut cfg, &store, &mut known) {
                     return (
                         cfg,
                         Some(format!(
@@ -200,7 +207,7 @@ pub fn load() -> (Config, Option<String>) {
                 // Re-read the file, which was not rewritten, and overlay whatever
                 // did make it into the Keychain.
                 let mut fresh = read_config_file();
-                let _ = crate::secrets::hydrate(&mut fresh, &store);
+                let _ = crate::secrets::hydrate(&mut fresh, &store, &mut known);
                 (
                     fresh,
                     Some(format!(
@@ -226,8 +233,13 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
         .collect();
     #[cfg(target_os = "macos")]
     {
-        crate::secrets::persist_secrets(cfg, &previous_custom_ids, &crate::keychain::KeychainStore)
-            .map_err(std::io::Error::other)?;
+        crate::secrets::persist_secrets(
+            cfg,
+            &previous_custom_ids,
+            &crate::keychain::KeychainStore,
+            &mut KNOWN_KEYS.lock().unwrap(),
+        )
+        .map_err(std::io::Error::other)?;
         write_config_file(&crate::secrets::redact(cfg))
     }
     #[cfg(not(target_os = "macos"))]
